@@ -25,9 +25,12 @@ export async function api<T = unknown>(path: string, data?: unknown): Promise<T>
   const value = await r.json();
   if (!r.ok) {
     if (r.status === 401 && !path.startsWith('auth/') && path !== 'orgs') location.reload();
-    throw Error(value.error || value.message || 'Não foi possível concluir.');
+    const detail = value && typeof value === 'object'
+      ? ('error' in value && value.error) || ('message' in value && value.message)
+      : undefined;
+    throw Error(typeof detail === 'string' && detail ? detail : 'Não foi possível concluir.');
   }
-  return value;
+  return value as T;
 }
 export type Org = {
   id: string;
