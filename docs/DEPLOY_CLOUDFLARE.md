@@ -1,5 +1,26 @@
 # Staging em workers.dev
 
+## Sprint 02 · preparação antes de qualquer alteração remota
+
+Ler [arquitectura, riscos e ensaio](SPRINT_02_AGENT_RAG_SCHEDULING.md). O repositório contém placeholders para o UUID e o endereço. Não substituir recursos em funcionamento. O workflow GitHub valida o pacote. Manter a branch local até aprovação e verificar eventuais builds automáticos ligados à main antes de integrar.
+
+- Confirmar conta, plano, Workers AI, Vectorize, D1, Queue, limitador e cron de staging. Partilhar a fila existente por tipo de tarefa. Manter as autorizações TEST_ORG e TEST_PHONE_ID existentes. Não alterar o webhook nem o domínio.
+- Conferir o catálogo e quotas da conta. [Workers Free](https://developers.cloudflare.com/workers/platform/limits/) tem 100 000 pedidos/dia e 10 ms CPU por pedido HTTP. [D1](https://developers.cloudflare.com/d1/platform/pricing/) oferece 5 milhões de linhas lidas e 100 000 escritas por dia. [Queues](https://developers.cloudflare.com/queues/platform/pricing/) inclui 10 000 operações diárias. Incluir escrita, leitura, remoção, repetições e índices no cálculo. [Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/) inclui 10 000 neurons/dia. [Vectorize](https://developers.cloudflare.com/vectorize/platform/pricing/) inclui 5 milhões de dimensões armazenadas e 30 milhões consultadas/mês. Com 1024 dimensões, 4 882 vectores já aproximam o limite de armazenamento. Consultas mensais incluem vectores armazenados mais consultas, vezes a dimensão. Os limites são partilhados entre organizações e serviços da conta. Não aceitar upgrade nem criar custos. O dry-run não mede CPU real.
+- Conferir `MAX_DOCS`, `MAX_CHARS`, `DAILY_AI` e binding `VECTOR`. Verificar primeiro se o índice já existe e se a dimensão e a métrica correspondem ao modelo. Executar o bloco seguinte apenas com autorização explícita, num índice novo exclusivo de staging. Criar o índice de metadados antes da primeira ingestão.
+
+```powershell
+npx.cmd wrangler vectorize list
+npx.cmd wrangler vectorize create bomclique-staging-bge-m3-v1 --dimensions=1024 --metric=cosine
+npx.cmd wrangler vectorize create-metadata-index bomclique-staging-bge-m3-v1 --propertyName=base --type=string
+```
+
+- Criar um cliente Google Web separado do Better Auth, activar Calendar API e configurar o callback exacto `BASE_URL/api/calendar/callback`. Restringir a utilizadores de teste. Rever [OAuth Web Server](https://developers.google.com/identity/protocols/oauth2/web-server) e os [escopos](https://developers.google.com/workspace/calendar/api/auth) calendar.calendarlist.readonly, calendar.events e calendar.events.freebusy. Usar apenas calendários de sandbox. OpenAI é opcional e requer chave própria e autorização de utilização externa.
+- Para primeira configuração autorizada de integrações, introduzir os valores apenas no prompt do Wrangler. Não substituir segredos existentes. MASTER_KEY requer 32 bytes aleatórios em base64, geridos num cofre. Usar `npx.cmd wrangler secret put MASTER_KEY --env staging` e, só para Calendar, os mesmos comandos com CALENDAR_ID e CALENDAR_SECRET. Guardar a chave OpenAI opcional através de Integrações IA.
+- Antes de migrar, exportar backup protegido da base autorizada fora do repositório e testar restauro isolado. Rever `npx.cmd wrangler d1 migrations list DB --remote --env staging`. Aplicar, apenas depois de autorização específica, 0002_intelligence, 0003_guards e 0004_operations por ordem com o comando de migração abaixo. Estas migrações são aditivas. Manter 0001 e FAQ. Não voltar a executar seed remotamente.
+- Se faltar um binding Free, suspender o deploy e usar o roteiro local. Com todos os recursos e aprovações, validar staging, aplicar migrações e publicar uma versão antes de ligar um perfil ao canal de teste. Medir CPU, ingestão, consultas, escrita D1 e consumo global.
+- Para rollback, pausar a automação, suspender a entrada de tarefas e drenar a fila, incluindo tarefas task:, antes de voltar ao Worker anterior que desconhece esse prefixo. Rever execuções incertas e sincronizações pendentes. Preservar as tabelas novas e o índice para reconciliação. O rollback de código não desfaz pedidos, reservas nem eventos. Nunca apagar a base ou o índice como mecanismo de rollback.
+
+
 Não houve publicação. Execute apenas com autorização e numa conta de teste Free. Pare se alguma operação exigir um plano pago. Conclua primeiro os testes locais do README. Use PowerShell a partir da raiz.
 
 ## Validação no GitHub

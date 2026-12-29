@@ -1,4 +1,10 @@
 export interface Env {
+  VECTOR?: VectorizeIndex;
+  MASTER_KEY?: string;
+  CALENDAR_ID?: string;
+  CALENDAR_SECRET?: string;
+  MAX_DOCS?: string;
+  MAX_CHARS?: string;
   DB: D1Database;
   QUEUE: Queue<string>;
   AI: Ai;

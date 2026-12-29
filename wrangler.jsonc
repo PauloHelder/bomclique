@@ -20,7 +20,7 @@
   "vars": {
     "MODE": "local",
     "BASE_URL": "http://localhost:8787",
-    "MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
+    "MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "DAILY_AI": "40",
     "GRAPH_VERSION": "v23.0"
   },
@@ -59,10 +59,13 @@
   "env": {
     "staging": {
       "name": "bomclique-staging",
+      "vectorize": [{"binding":"VECTOR","index_name":"bomclique-staging-bge-m3-v1"}],
       "vars": {
         "MODE": "staging",
+        "MAX_DOCS": "30",
+        "MAX_CHARS": "32000",
         "BASE_URL": "https://bomclique-staging.SUBDOMAIN.workers.dev",
-        "MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
+        "MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         "DAILY_AI": "40",
         "GRAPH_VERSION": "v23.0"
       },

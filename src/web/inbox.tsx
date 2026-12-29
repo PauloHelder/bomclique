@@ -1,4 +1,5 @@
-﻿import {MessageBar} from './whatsapp'
+import {ContactPanel} from './studio'
+import {MessageBar} from './whatsapp'
 import {DrawerForm, SearchField, Select, Badge} from './components/ui/patterns'
 import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { Info, CheckCheck, Check, ArrowLeft, X, Search, MessagesSquare } from 'lucide-react';
@@ -31,6 +32,7 @@ type Detail = {
   created: number;
 };
 const status: Record<string, string> = {
+  thinking:"A pensar", action_pending:"A validar",retrieving:"A consultar fontes",
   pending: 'Pendente',
   ready: 'Em fila',
   working: 'Em processamento',
@@ -173,7 +175,7 @@ export function Inbox({
         }}><Info /></Button></header>
  <div className="actions">{chat.mode==='human'&&<Button onClick={()=>transition('human')}>Assumir atendimento</Button>}{chat.mode !== 'ai' && <Button onClick={() => transition('ai')}>Devolver à IA</Button>}{chat.mode !== 'closed' && <Button onClick={() => transition('closed')}>Encerrar</Button>}</div>
  <div className="history" role="log" ref={scroll}>{more && <Button onClick={() => run(() => read(chat.id, messages[0].cursor))}>Histórico anterior</Button>}
- {messages.map((m,i) => <div key={m.id}>{(!i||new Date(messages[i-1].created*1000).toDateString()!==new Date(m.created*1000).toDateString())&&<div className="wa-date">{new Date(m.created*1000).toLocaleDateString("pt-PT")}</div>}<article className={m.author === 'contact' ? '' : 'out'} key={m.id}><div>{m.body}</div><small>{m.author === 'ai' ? 'IA' : m.author === 'human' ? 'Equipa' : chat.name} · {time(m.created)} · {status[m.status] || m.status}{m.job && ['unknown', 'failed', 'handoff', 'cancelled', 'retry'].includes(m.job) && m.status !== m.job ? ' · ' + status[m.job] : ''}{m.author!=='contact'&&(m.status==='sent'?<Check/>:['delivered','read'].includes(m.status)?<CheckCheck className={m.status==='read'?'wa-read':''}/>:null)}</small></article></div>)}</div>
+ {messages.map((m,i) => <div key={m.id}>{(!i||new Date(messages[i-1].created*1000).toDateString()!==new Date(m.created*1000).toDateString())&&<div className="wa-date">{new Date(m.created*1000).toLocaleDateString("pt-PT")}</div>}<article className={m.author === 'contact' ? '' : 'out'} key={m.id}><div>{m.body}</div><small>{m.author === 'ai' ? 'IA' : m.author === 'human' ? 'Equipa' : chat.name} · {time(m.created)} · {status[m.status] || m.status}{m.job && ['unknown', 'failed', 'handoff', 'cancelled', 'retry','ready','working','thinking','action_pending','retrieving','sending'].includes(m.job) && m.status !== m.job ? ' · ' + status[m.job] : ''}{m.author!=='contact'&&(m.status==='sent'?<Check/>:['delivered','read'].includes(m.status)?<CheckCheck className={m.status==='read'?'wa-read':''}/>:null)}</small></article></div>)}</div>
  {chat.mode==='human'?<MessageBar key={chat.id} value={drafts[chat.id]||''}
     change={value=>write(prev=>({...prev,[chat.id]:value}))}
     send={async body=>{
@@ -186,6 +188,6 @@ export function Inbox({
           open(undefined);
           infoButton.current?.focus();
         }}><X /></Button></header>
- <section className="p-5 grid gap-4"><Avatar name={detail.name} /><h2>{detail.name}</h2><p>WhatsApp · {detail.identity}</p><hr /><p>Responsável · {detail.owner || 'Sem atribuição'}</p><p>{detail.agent} · {detail.active ? 'Activo' : 'Inactivo'}</p><p>{modes[chat.mode]}</p><hr /><p>{detail.total} mensagens desde {new Date(detail.created * 1000).toLocaleDateString('pt-PT')}</p></section></dialog>}
+ <section className="p-5 grid gap-4"><Avatar name={detail.name} /><h2>{detail.name}</h2><p>WhatsApp · {detail.identity}</p><hr /><p>Responsável · {detail.owner || 'Sem atribuição'}</p><p>{detail.agent} · {detail.active ? 'Activo' : 'Inactivo'}</p><p>{modes[chat.mode]}</p><hr /><p>{detail.total} mensagens desde {new Date(detail.created * 1000).toLocaleDateString('pt-PT')}</p><ContactPanel key={chat.id} base={base} id={chat.id}/></section></dialog>}
  </main>;
 }

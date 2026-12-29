@@ -4,7 +4,11 @@ import { auth } from './auth';
 import { query, uuid, batch, receive, publish, takeover, words, type Env } from './core';
 import { consume, reconcile } from './jobs';
 import { webhook } from './webhook';
-import { answer } from './providers';
+import {mutate,overview} from './studio';
+import {callback} from './calendar';
+import {Fault} from './intelligence';
+import {respond} from './engine';
+import {work,recover} from './tasks';
 type App = {
   Bindings: Env;
   Variables: {
@@ -17,6 +21,7 @@ const app = new Hono<App>();
 const name = z.string().trim().min(1).max(100),
   body = z.string().trim().min(1).max(4000);
 app.onError((err, c) => {
+  if(err instanceof Fault)return c.json({error:({quota:'Limite diário ou de conversa atingido.',busy:'Horário indisponível.',config:'Verifique a configuração da integração.',conflict:'Conflito de versão ou horário. Actualize os dados.',provider:'Fornecedor indisponível.',invalid:'Dados inválidos.',timeout:'Tempo esgotado.',permission:'Operação não autorizada.'})[err.code]},409)
   if (err instanceof z.ZodError || err instanceof SyntaxError) return c.json({
     error: 'Verifique os campos enviados.'
   }, 400);
@@ -67,6 +72,11 @@ app.use('/api/*', async (c, next) => {
   c.set('user', session.user.id);
   await next();
 });
+app.get('/api/calendar/callback',async c=>{
+ await callback(c.env,c.get('user'),c.req.query('state')||'',c.req.query('code')||'')
+ c.header('Referrer-Policy','no-referrer')
+ return c.redirect('/')
+})
 app.get('/api/orgs', async c => {
   const db = c.env.DB,
     user = c.get('user');
@@ -87,13 +97,15 @@ app.use('/api/o/:org/*', async (c, next) => {
   const member = await query(c.env, o)("SELECT role FROM memberships WHERE organization_id=? AND id=?", c.get('user')).first<{
     role: string;
   }>();
-  if (!member || member.role === 'agent' && !['dashboard', 'chats', 'history', 'mode', 'send', 'details'].includes(c.req.path.split('/').pop()!)) return c.json({
+  if (!member || member.role === 'agent' && !['dashboard', 'chats', 'history', 'mode', 'send', 'details','context'].includes(c.req.path.split('/').pop()!)) return c.json({
     error: 'Sem permissão.'
   }, 403);
   c.set('org', o);
   c.set('role', member.role);
   await next();
 });
+app.get('/api/o/:org/studio',async c=>c.json(await overview(c.env,c.get('org'),c.req.query('section')||'',c.req.query('id'))))
+app.post('/api/o/:org/studio',async c=>c.json(await mutate(c.env,c.get('org'),c.get('user'),await c.req.json())??{}))
 app.get('/api/o/:org/:op', async c => {
   const o = c.get('org'),
     q = query(c.env, o),
@@ -121,12 +133,13 @@ app.get('/api/o/:org/:op', async c => {
       {
         const id = name.parse(p.id);
         await q("UPDATE conversations SET unread=0 WHERE organization_id=? AND id=? AND unread>0", id).run();
-        return c.json((await q(`SELECT m.*,m.rowid cursor,j.state job FROM messages m LEFT JOIN pending_jobs j ON j.organization_id=m.organization_id AND j.id=m.id WHERE m.organization_id=? AND m.conversation=? AND m.rowid<? ORDER BY m.rowid DESC LIMIT 40`, id, cursor).all()).results.reverse());
+        return c.json((await q(`SELECT m.*,m.rowid cursor,CASE WHEN j.state='working' THEN j.phase ELSE j.state END job,j.changed FROM messages m LEFT JOIN pending_jobs j ON j.organization_id=m.organization_id AND j.id=m.id WHERE m.organization_id=? AND m.conversation=? AND m.rowid<? ORDER BY m.rowid DESC LIMIT 40`, id, cursor).all()).results.reverse());
       }
+    case 'context':return c.json(await overview(c.env,o,'context',p.id))
     case 'details':
-      return c.json(await q(`SELECT t.name,i.id identity,u.name owner,a.name agent,a.active,v.created,
+      return c.json(await q(`SELECT t.name,i.id identity,u.name owner,coalesce(json_extract(pf.config,'$.name'),a.name) agent,coalesce(json_extract(pf.config,'$.active'),a.active) active,v.created,
  (SELECT count(*) FROM messages WHERE organization_id=v.organization_id AND conversation=v.id) total
- FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact JOIN contact_identities i ON i.organization_id=v.organization_id AND i.contact=t.id LEFT JOIN user u ON u.id=v.owner JOIN agents a ON a.organization_id=v.organization_id WHERE v.organization_id=? AND v.id=?`, name.parse(p.id)).first());
+ FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact JOIN contact_identities i ON i.organization_id=v.organization_id AND i.contact=t.id LEFT JOIN user u ON u.id=v.owner JOIN agents a ON a.organization_id=v.organization_id LEFT JOIN assignments aa ON aa.organization_id=v.organization_id AND aa.id=v.channel LEFT JOIN profiles pf ON pf.organization_id=aa.organization_id AND pf.id=aa.profile WHERE v.organization_id=? AND v.id=?`, name.parse(p.id)).first());
     default:
       return c.notFound();
   }
@@ -185,7 +198,7 @@ app.post('/api/o/:org/:op', async c => {
       {
         const active = z.boolean().parse(p.active);
         const ops = [q("UPDATE agents SET name=?2,instructions=?3,active=?4 WHERE organization_id=?1", name.parse(p.name), z.string().max(1000).parse(p.instructions), Number(active)), audit];
-        if (!active) ops.push(q("UPDATE conversations SET version=version+1,mode='human' WHERE organization_id=? AND mode='ai'"));
+        if (!active) ops.push(q("UPDATE conversations SET version=version+1,mode='human' WHERE organization_id=?1 AND mode='ai' AND channel NOT IN (SELECT id FROM assignments WHERE organization_id=?1)"));
         await batch(e, ops);
         break;
       }
@@ -204,7 +217,7 @@ app.post('/api/o/:org/:op', async c => {
       break;
     case 'preview':
       return c.json({
-        answer: (await answer(e, o, body.parse(p.body))) || 'Transferir para atendimento humano.'
+        answer: (await respond(e,o,body.parse(p.body),undefined,{profile:'main'})).reply || 'Transferir para atendimento humano.'
       });
     case 'mode':
       await takeover(e, o, name.parse(p.id), z.enum(['ai', 'human', 'closed']).parse(p.mode), actor);
@@ -231,11 +244,12 @@ export default {
   fetch: app.fetch,
   async queue(messages: MessageBatch<string>, e: Env) {
     for (const m of messages.messages) {
-      await consume(e, m.body);
+      if(m.body.startsWith('task:'))await work(e,m.body.slice(5)); else await consume(e, m.body);
       m.ack();
     }
   },
   async scheduled(_: ScheduledController, e: Env) {
     await reconcile(e);
+    await recover(e);
   }
 };

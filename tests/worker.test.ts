@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import { randomUUID } from 'node:crypto';
-const base = 'http://localhost:8787';
+const base = process.env.SPRINT_SANDBOX === '1' ? 'http://localhost:8789' : 'http://localhost:8787';
 function browser() {
   let cookie = '';
   return async <T = unknown>(path: string, input?: object, status = 200) => {
@@ -9,88 +9,174 @@ function browser() {
       headers: {
         cookie,
         origin: base,
-        'content-type': 'application/json'
+        'content-type': 'application/json',
       },
-      body: input ? JSON.stringify(input) : undefined
+      body: input ? JSON.stringify(input) : undefined,
     });
-    const fresh = res.headers.getSetCookie().find(v => v.includes('session_token'));
+    const fresh = res.headers.getSetCookie().find((v) => v.includes('session_token'));
     if (fresh) cookie = fresh.split(';')[0];
-    if (status === 200) expect(res.ok, path).toBe(true);else expect(res.status, path).toBe(status);
-    return await res.json() as T;
+    if (status === 200) expect(res.ok, path).toBe(true);
+    else expect(res.status, path).toBe(status);
+    return (await res.json()) as T;
   };
 }
-test.skipIf(process.env.WORKER_TEST !== '1')('Wrangler local • sessão, isolamento, fila e atendimento', async () => {
-  const a = browser(),
-    b = browser();
-  const account = () => ({
-    name: 'Demo',
-    email: randomUUID() + '@example.test',
-    password: randomUUID()
-  });
-  const user = account();
-  expect((await a<{local:boolean}>('config')).local).toBe(true);
-  await a('orgs', undefined, 401);
-  await a('auth/sign-up/email', user);
-  await a('auth/sign-out', {});
-  await a('orgs', undefined, 401);
-  await a('auth/sign-in/email', user);
-  await b('auth/sign-up/email', account());
-  const {
-    id
-  } = await a<{id:string}>('orgs', {
-    name: 'Teste local'
-  });
-  const path = 'o/' + id + '/';
-  await b(path + 'dashboard', undefined, 403);
-  await b(path + 'agent', {
-    active: true,
-    name: 'Intruso',
-    instructions: ''
-  }, 403);
-  await a(path + 'channel', {
-    phone: 'fake-' + id
-  });
-  await a(path + 'agent', {
-    name: 'Lia',
-    active: true,
-    instructions: ''
-  });
-  await a(path + 'faq', {
-    question: 'Horário?',
-    answer: 'Das 8h às 18h.'
-  });
-  await a(path + 'test', {
-    body: 'Qual é o horário?'
-  });
-  const [chat] = await a<{id:string}[]>(path + 'chats');
-  await b(path + 'history?id=' + chat.id, undefined, 403);
-  await b(path + 'mode', {
-    id: chat.id,
-    mode: 'closed'
-  }, 403);
-  await expect.poll(async () => await a(path + 'history?id=' + chat.id), {
-    timeout: 20000,
-    interval: 1500
-  }).toMatchObject([{
-    author: 'contact'
-  }, {
-    author: 'ai',
-    status: 'accepted',
-    body: 'Das 8h às 18h.'
-  }]);
-  await a(path + 'mode', {
-    id: chat.id,
-    mode: 'human'
-  });
-  await a(path + 'send', {
-    id: chat.id,
-    body: 'Olá'
-  });
-  await expect.poll(async () => (await a<unknown[]>(path + 'history?id=' + chat.id)).at(-1), {
-    timeout: 20000,
-    interval: 1500
-  }).toMatchObject({
-    author: 'human',
-    status: 'accepted'
-  });
-}, 60000);
+test.skipIf(process.env.WORKER_TEST !== '1')(
+  'Wrangler local • sessão, isolamento, fila e atendimento',
+  async () => {
+    const a = browser(),
+      b = browser();
+    const account = () => ({
+      name: 'Demo',
+      email: randomUUID() + '@example.test',
+      password: randomUUID(),
+    });
+    const user = account();
+    expect((await a<{ local: boolean }>('config')).local).toBe(true);
+    await a('orgs', undefined, 401);
+    await a('auth/sign-up/email', user);
+    await a('auth/sign-out', {});
+    await a('orgs', undefined, 401);
+    await a('auth/sign-in/email', user);
+    await b('auth/sign-up/email', account());
+    const { id } = await a<{ id: string }>('orgs', {
+      name: 'Teste local',
+    });
+    const path = 'o/' + id + '/';
+    await b(path + 'dashboard', undefined, 403);
+    await b(path + 'studio?section=profiles', undefined, 403);
+    await b(path + 'studio', { op: 'configure', budget: 20, provider: 'workers' }, 403);
+    await a(path + 'studio', {
+      op: 'document',
+      title: 'Manual',
+      category: 'FAQ',
+      content: 'Ortodontia por 45000 Kz',
+    });
+    await expect
+      .poll(
+        async () =>
+          (await a<{ documents: { state: string }[] }>(path + 'studio?section=documents')).documents[0]
+            ?.state,
+        { timeout: 15000, interval: 1500 },
+      )
+      .toBe('ready');
+    expect(await a(path + 'studio', { op: 'search', profile: 'main', input: 'Ortodontia' })).toMatchObject({
+      sources: [{ text: 'Ortodontia por 45000 Kz' }],
+    });
+    await b(
+      path + 'agent',
+      {
+        active: true,
+        name: 'Intruso',
+        instructions: '',
+      },
+      403,
+    );
+    await a(path + 'channel', {
+      phone: 'fake-' + id,
+    });
+    await a(path + 'agent', {
+      name: 'Lia',
+      active: true,
+      instructions: '',
+    });
+    await a(path + 'faq', {
+      question: 'Horário?',
+      answer: 'Das 8h às 18h.',
+    });
+    await a(path + 'test', {
+      body: 'Qual é o horário?',
+    });
+    const [chat] = await a<{ id: string }[]>(path + 'chats');
+    await b(path + 'history?id=' + chat.id, undefined, 403);
+    await b(
+      path + 'mode',
+      {
+        id: chat.id,
+        mode: 'closed',
+      },
+      403,
+    );
+    await expect
+      .poll(async () => await a(path + 'history?id=' + chat.id), {
+        timeout: 20000,
+        interval: 1500,
+      })
+      .toMatchObject([
+        {
+          author: 'contact',
+        },
+        {
+          author: 'ai',
+          status: 'accepted',
+          body: 'Das 8h às 18h.',
+        },
+      ]);
+    const studio = path + 'studio';
+    await a(studio, {
+      op: 'service',
+      name: 'Limpeza',
+      price: 2500000,
+      active: true,
+      duration: 30,
+      conditions: 'Pagamento pendente',
+      description: 'Consulta',
+    });
+    const agent = await a<{ id: string }>(studio, {
+      op: 'profile',
+      name: 'Lia',
+      active: true,
+      role: 'Vendedor',
+      tools: ['propose_offer', 'create_confirmed_order', 'check_availability', 'create_appointment'],
+    });
+    await a(studio, { op: 'assign', channel: 'main', id: agent.id });
+    await a(studio, {
+      op: 'resource',
+      name: 'Ana',
+      rules: { days: [0, 1, 2, 3, 4, 5, 6], open: 0, close: 24 },
+      calendar: 'fake',
+    });
+    async function turn(body: string, pattern: RegExp) {
+      await a(path + 'test', { body });
+      await expect
+        .poll(
+          async () => {
+            const last = (await a<{ body: string; author: string }[]>(path + 'history?id=' + chat.id)).at(-1);
+            return last?.author === 'ai' ? last.body : '';
+          },
+          { timeout: 15000, interval: 1500 },
+        )
+        .toMatch(pattern);
+    }
+    await turn('Comprar Limpeza', /Total/);
+    await turn('sim', /Pedido/);
+    await turn('Agendar', /Luanda/);
+    await turn('1', /Confirma/);
+    await turn('sim', /Reserva local/);
+    await expect
+      .poll(
+        async () =>
+          (await a<{ appointments: { sync: string }[] }>(studio + '?section=agenda')).appointments[0]?.sync,
+        { timeout: 15000, interval: 1500 },
+      )
+      .toBe('simulated');
+    await b(studio + '?section=pipeline', undefined, 403);
+    await a(path + 'mode', {
+      id: chat.id,
+      mode: 'human',
+    });
+    await a(path + 'send', {
+      id: chat.id,
+      body: 'Olá',
+    });
+    await expect
+      .poll(async () => (await a<unknown[]>(path + 'history?id=' + chat.id)).at(-1), {
+        timeout: 20000,
+        interval: 1500,
+      })
+      .toMatchObject({
+        author: 'human',
+        status: 'accepted',
+      });
+  },
+  60000,
+);
