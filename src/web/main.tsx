@@ -54,19 +54,29 @@ function App() {
       return () => clearTimeout(timer);
     }
   }, [notice]);
-  function auth(register:boolean) {
-    const title=register?'Criar conta de teste':'Iniciar sessão'
-    return <DrawerForm title={title} secondary={register} submit={local?register?'Criar conta':'Entrar':'Continuar com Google'}
-      save={async data=>{
+  const [register, setRegister] = useState(false)
+  function auth() {
+    return <form className="grid gap-4" onSubmit={event=>{
+      event.preventDefault()
+      if (busy) return
+      const data = Object.fromEntries(new FormData(event.currentTarget))
+      run(async ()=>{
         if(local){
           await api(register?'auth/sign-up/email':'auth/sign-in/email',{...data,name:'Operador'})
           await load()
         } else location.assign((await api<{url:string}>('auth/sign-in/social',{provider:'google',callbackURL:location.origin})).url)
-      }}>
+      })
+    }}>
       {local?<><label>Email<Input name="email" type="email" required autoComplete="email"/></label>
         <label>Palavra-passe<Input type="password" name="password" required minLength={8} autoComplete={register?'new-password':'current-password'}/></label></>
         :<p>Continue com a sua conta Google para aceder ao espaço de atendimento.</p>}
-    </DrawerForm>
+      <Button type="submit" className="primary" disabled={busy}>
+        {local ? register ? 'Criar conta' : 'Entrar' : 'Continuar com Google'}
+      </Button>
+      {local && <Button type="button" disabled={busy} onClick={()=>{show(''); setRegister(!register)}}>
+        {register ? 'Voltar ao início de sessão' : 'Criar conta de teste'}
+      </Button>}
+    </form>
   }
   const logout = <Button title="Terminar sessão" onClick={() => run(async () => {
     await api('auth/sign-out', {});
@@ -82,7 +92,7 @@ function App() {
  {notice && <Toast error={error} onClose={()=>show("")}>{notice}</Toast>}
  {!org ? <main className="fullscreen entry"><div className="absolute right-5 top-5 flex gap-2"><Theme />{orgs && logout}</div>
  <section className="card grid gap-5"><Brand />
- {!ready ? <Button onClick={() => run(load)}>Carregar aplicação</Button> : !orgs ? <><div><h1>Boas-vindas</h1><p>Aceda ao seu espaço de atendimento.</p></div>{auth(false)}{local&&auth(true)}</> : <><h1>Escolha uma organização</h1>{orgs.map(o => <Button className="row" key={o.id} onClick={() => {
+ {!ready ? <Button onClick={() => run(load)}>Carregar aplicação</Button> : !orgs ? <><div><h1>{register ? 'Criar conta de teste' : 'Boas-vindas'}</h1></div>{auth()}</> : <><h1>Escolha uma organização</h1>{orgs.map(o => <Button className="row" key={o.id} onClick={() => {
             pick(o);
             go(0);
           }}><Building2 />{o.name}<ArrowRight className="ml-auto" /></Button>)}
