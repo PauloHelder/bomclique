@@ -41,6 +41,7 @@ beforeEach(() => {
     'migrations/0002_intelligence.sql',
     'migrations/0003_guards.sql',
     'migrations/0004_operations.sql',
+    'migrations/0005_live_inbox.sql',
     'tests/seed.sql',
   ])
     db.exec(readFileSync(f, 'utf8'));
@@ -163,6 +164,32 @@ test('desconhecida e agente inactivo', async () => {
   expect(one('conversations').mode).toBe('human');
   expect(send).toHaveBeenCalledTimes(2);
 });
+test('recusa 131030 preserva a preferência, bloqueia entradas e invalida a fila antiga', async () => {
+  await incoming();
+  await incoming(undefined, 'next');
+  const job = id(),
+    v = String(one('conversations').id);
+  const provider = { send: vi.fn(async () => sendFailure(400, { error: { code: 131030 } })) };
+  await consume(e, job, provider);
+  expect(one('conversations')).toMatchObject({ transport: 'failed', mode: 'ai', preference: 'ai' });
+  expect(one("pending_jobs WHERE state='cancelled'")).toBeTruthy();
+  expect((await takeover(e, 'demo0', v, 'ai', 'u'))[0].meta.changes).toBe(0);
+  await incoming(undefined, 'blocked');
+  expect(db.prepare('SELECT * FROM pending_jobs').all()).toHaveLength(2);
+  await consume(e, job, provider);
+  expect(provider.send).toHaveBeenCalledTimes(1);
+});
+test('eventos de entrega repetidos ou atrasados não alteram uma falha terminal', async () => {
+  await incoming();
+  await consume(e, id(), { send: async () => 'abc' });
+  await delivery(e, 'fake0', 'abc', 'failed');
+  const revision = one('conversations').revision;
+  await delivery(e, 'fake0', 'abc', 'failed');
+  await delivery(e, 'fake0', 'abc', 'delivered');
+  await delivery(e, 'fake0', 'abc', 'read');
+  expect(one('conversations')).toMatchObject({ transport: 'failed', revision, mode: 'ai' });
+  expect(one("messages WHERE author='ai'").status).toBe('failed');
+});
 test('takeover e retoma invalidam trabalho antigo', async () => {
   await incoming();
   for (const mode of ['human', 'ai']) await takeover(e, 'demo0', String(one('conversations').id), mode, 'u');
@@ -223,7 +250,7 @@ test('crash em envio não volta à fila', async () => {
   await reconcile(e);
   await consume(e, id());
   expect(one('pending_jobs').state).toBe('unknown');
-  expect(one('conversations').mode).toBe('human');
+  expect(one('conversations')).toMatchObject({ mode: 'ai', transport: 'unknown' });
 });
 test.each([true, false])('erro ambíguo %s', async (ambiguous) => {
   await incoming();
@@ -270,7 +297,7 @@ test.each([
     expect(one('pending_jobs')).toMatchObject({ state, tries: count });
     const diagnostic = { category, httpStatus: status, metaCode: code, metaSubcode: 42 };
     expect(JSON.parse(String(one('pending_jobs').reason))).toEqual(diagnostic);
-    expect(one('conversations').mode).toBe('human');
+    expect(one('conversations')).toMatchObject({ mode: 'ai', preference: 'ai', transport: state });
     expect(one("messages WHERE author='ai'").status).toBe(state);
     expect(db.prepare('SELECT * FROM outbound_attempts').all()).toHaveLength(count);
     expect(log.mock.calls.map(([s]) => JSON.parse(s).diagnostic).filter(Boolean)).toEqual(

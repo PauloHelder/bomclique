@@ -1,5 +1,26 @@
 # Staging em workers.dev
 
+## Omnichannel em tempo real
+
+Aplicar a migração aditiva `0005_live_inbox.sql` após 0004, com a mesma política de autorização e backup descrita abaixo. O Worker declara a classe `InboxHub`, binding `HUB` e migração SQLite `v1-inbox` para Durable Objects. Conferir o histórico de migrações da conta antes da primeira publicação. Não alterar tags já aplicadas. O rollback deve manter a classe e o binding disponíveis enquanto existirem clientes ou versões que dependam deles.
+
+O Worker valida a sessão Better Auth, a origem e a participação em `GET /api/o/:org/live`. A sala corresponde ao ID da organização. Cada difusão revalida as sessões e a participação em D1. Os frames contêm apenas `conversation` e `version`. Uma invalidação geral usa ID vazio e versão zero. As notificações seguem os commits e podem ser agrupadas. A API continua a ser a fonte de verdade. Se um aviso isolado se perder sem o socket fechar, a sincronização ocorre no próximo evento ou na renovação da ligação (dez minutos). A perda de ligação activa uma recuperação com espera crescente e polling a cada 30 segundos apenas no Omnichannel visível. Sem heartbeat periódico no servidor.
+
+A leitura do histórico não altera o contador. `POST /api/o/:org/read` exige `id` e o cursor da última mensagem recebida. `POST /api/o/:org/resume` exige `id` e `version` da conversa bloqueada. Confirmar o diagnóstico e verificar entregas incertas na Meta antes de reactivar. Ocorre uma nova versão, sem reenfileirar trabalhos anteriores. O takeover impede novos efeitos após a troca de versão. Um POST que já saiu para a Meta não pode ser revogado. Em conversas históricas a migração preserva o modo conhecido porque nem sempre é possível inferir a preferência anterior à falha.
+
+O [plano Free de Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/) prevê 100 000 pedidos e 13 000 GB-s por dia. Contar cada ligação, aviso interno, consulta de sessão e leituras e escritas de D1. A [hibernação](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) permite manter sockets ociosos sem duração activa. O dry-run valida o pacote e os bindings. Medir limites efectivos da conta em sandbox autorizado.
+
+### Testes isolados de duas sessões
+
+Em PowerShell, depois do build, usar apenas o Worker de testes no endereço local abaixo. A fixture força a recusa 131030 para uma resposta sintética e não deve ser publicada.
+
+```powershell
+npx.cmd wrangler d1 migrations apply DB --local --persist-to .wrangler/live-test
+npx.cmd wrangler dev tests/live-worker.ts --local --ip 127.0.0.1 --port 8791 --var BASE_URL:http://localhost:8791 --persist-to .wrangler/live-test
+```
+
+Com `playwright-core` disponível no caminho de módulos Node e Edge instalado, executar noutra consola `node tests/live.browser.cjs` e `node tests/fallback.browser.cjs`. Os scripts criam contas e organizações fictícias. O segundo intercepta o temporizador do navegador para ensaiar indisponibilidade do WebSocket sem consumir quota real. Para a suite Vitest com o Worker normal na porta 8789, seguir o [roteiro de integração](SPRINT_02_AGENT_RAG_SCHEDULING.md).
+
 ## Sprint 02 · preparação antes de qualquer alteração remota
 
 Ler [arquitectura, riscos e ensaio](SPRINT_02_AGENT_RAG_SCHEDULING.md). O repositório contém placeholders para o UUID e o endereço. Não substituir recursos em funcionamento. O workflow GitHub valida o pacote. Manter a branch local até aprovação e verificar eventuais builds automáticos ligados à main antes de integrar.

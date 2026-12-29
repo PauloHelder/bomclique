@@ -78,6 +78,7 @@ export async function agent(e: Env, o: string, channel: string, pick?: string) {
   if (!main) throw new Fault('config');
   return { id: 'main', a: profile.parse({ ...main, active: !!main.active }) };
 }
+import {notifyInbox} from './live'
 async function phase(e: Env, o: string, turn: Turn, p: string) {
   await query(e, o)(
     "UPDATE pending_jobs SET phase=?2,changed=unixepoch() WHERE organization_id=?1 AND id=?3 AND lease=?4 AND state='working'",
@@ -85,6 +86,7 @@ async function phase(e: Env, o: string, turn: Turn, p: string) {
     turn.id,
     turn.lease,
   ).run();
+  await notifyInbox(e,o,turn.conversation)
 }
 export async function respond(
   e: Env,
@@ -572,7 +574,7 @@ export async function respond(
   const guard = q(
     `INSERT INTO runs(organization_id,id,conversation,agent,tool,sources,reply,reason,valid)
  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,EXISTS(SELECT 1 FROM conversations c JOIN pending_jobs j ON j.organization_id=c.organization_id AND j.conversation=c.id
- WHERE c.organization_id=?1 AND c.id=?3 AND c.mode='ai' AND c.version=?9 AND c.last_in>unixepoch()-86400 AND j.id=?2 AND j.lease=?10 AND j.state='working'))`,
+ WHERE c.organization_id=?1 AND c.id=?3 AND c.mode='ai' AND c.transport IS NULL AND c.version=?9 AND c.last_in>unixepoch()-86400 AND j.id=?2 AND j.lease=?10 AND j.state='working'))`,
     id,
     v,
     agentId,

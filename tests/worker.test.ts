@@ -111,6 +111,19 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
           body: 'Das 8h às 18h.',
         },
       ]);
+    const history = await a<{ cursor: number }[]>(path + 'history?id=' + chat.id);
+    const info = () => a<{ unread: number; revision: number; mode: string }>(path + 'chat?id=' + chat.id);
+    const before = await info();
+    expect(before.unread).toBe(1);
+    await a(path + 'history?id=' + chat.id);
+    expect(await info()).toEqual(before);
+    await b(path + 'read', { id: chat.id, cursor: history[0].cursor }, 403);
+    expect(await a(path + 'read', { id: chat.id, cursor: history[1].cursor })).toEqual({ changed: false });
+    expect(await a(path + 'read', { id: chat.id, cursor: history[0].cursor })).toEqual({ changed: true });
+    const read = await info();
+    expect(read.unread).toBe(0);
+    expect(await a(path + 'read', { id: chat.id, cursor: history[0].cursor })).toEqual({ changed: false });
+    expect(await info()).toEqual(read);
     const studio = path + 'studio';
     await a(studio, {
       op: 'service',

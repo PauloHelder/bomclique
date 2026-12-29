@@ -1,9 +1,10 @@
+import {useFeed} from './live'
 import {Studio} from './studio'
 import {Library, ShoppingBag, Columns3,CalendarDays,Plug,Activity} from 'lucide-react'
 import {Channel} from './whatsapp'
 import { Badge, Breadcrumb, Card, DataTable, Distribution, DrawerForm, Dropdown, EmptyState, KPI, Palette, Select, Textarea, Toast } from './components/ui/patterns'
 import { CheckCheck, Plus, Pencil } from 'lucide-react'
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LayoutDashboard, MessagesSquare, Radio, Bot, Users, PanelLeft, LogOut, ArrowRight, Building2, ChevronDown, RefreshCw, TriangleAlert } from 'lucide-react';
 import { Brand, Theme, Button, Input, Skeleton, api, type Context, type Org } from './ui';
@@ -125,9 +126,10 @@ function Dashboard({
   go: (n: number) => void;
 }) {
   const [data, set] = useState<Record<string, number>>();
-  useEffect(() => {
-    run(async () => set(await api('o/' + org.id + '/dashboard')));
-  }, []);
+  const latest=useRef(0)
+  async function update(){const n=++latest.current;const result=await api<Record<string,number>>('o/'+org.id+'/dashboard');if(n===latest.current)set(result)}
+  useFeed(org.id,update,false)
+  useEffect(()=>{run(update)},[org.id]);
   return <>
     <div className="line"><div><h1>Visão geral</h1><p>{org.name} · WhatsApp</p></div>
       <Button className="primary" onClick={()=>go(1)}><MessagesSquare/>Abrir conversas</Button></div>
@@ -145,7 +147,7 @@ function Dashboard({
       <Card className="stack"><h2>Distribuição das conversas</h2>
         {!data?<Skeleton/>:data.total?<Distribution total={data.total} rows={[['Com IA',data.ai],['Com a equipa',data.human],['Encerradas',data.closed]]}/>:
           <EmptyState>Receba a primeira mensagem pelo canal WhatsApp.</EmptyState>}
-        {!!data?.issues&&<p className="error flex gap-2"><TriangleAlert/>{data.issues} envio(s) com falha ou resultado incerto. Confira o histórico.</p>}
+        {!!data?.issues&&<p className="error flex gap-2"><TriangleAlert/>{data.issues} conversa(s) com envio suspenso. Confira o histórico.</p>}
       </Card>
     </div>
   </>

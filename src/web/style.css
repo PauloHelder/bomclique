@@ -72,6 +72,9 @@ aside .filters{padding:16px;gap:8px}
 .count{width:20px;height:20px;font-size:12px;background:var(--button);color:var(--on);margin-left:auto}
 .empty{align-items:center;justify-content:center;gap:8px}
 .empty svg{width:36px;height:36px;color:var(--ring)}
+.delivery-alert{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;background:var(--card);border-left:4px solid var(--primary);font-size:13px;max-height:35%;overflow:auto}
+.delivery-alert a{color:var(--button);text-decoration:underline}
+.delivery-alert small{flex:1 0 60%}
 .actions{padding:4px 12px;font-size:13px;gap:0;flex-wrap:wrap}
 .history{flex:1;overflow:auto;padding:20px;overflow-anchor:none}
 article{width:fit-content;max-width:84%;background:var(--card);border:1px solid var(--border);padding:8px 12px;border-radius:2px 12px 12px;margin-bottom:12px;white-space:pre-wrap;overflow-wrap:anywhere}

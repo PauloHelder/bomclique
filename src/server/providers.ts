@@ -18,7 +18,7 @@ export function sendFailure(httpStatus: number | null, body?: unknown): SendFail
   if (httpStatus && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) {
     const temporary = httpStatus === 429 || error?.is_transient ||
       [4, 17, 32, 613, 80007, 130429, 131056].includes(metaCode ?? -1);
-    category = temporary && ![401, 403].includes(httpStatus) && metaCode !== 190 ? 'transient' : 'permanent';
+    category = temporary && ![401, 403].includes(httpStatus) && metaCode !== 190 && metaCode !== 131030 ? 'transient' : 'permanent';
   }
   return { category, httpStatus, metaCode, metaSubcode };
 }
