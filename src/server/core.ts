@@ -1,4 +1,12 @@
+import {notifyInbox} from './live'
 export interface Env {
+  HUB?: DurableObjectNamespace;
+  VECTOR?: VectorizeIndex;
+  MASTER_KEY?: string;
+  CALENDAR_ID?: string;
+  CALENDAR_SECRET?: string;
+  MAX_DOCS?: string;
+  MAX_CHARS?: string;
   DB: D1Database;
   QUEUE: Queue<string>;
   AI: Ai;
@@ -60,11 +68,14 @@ export async function receive(e: Env, phone: string, external: string, from: str
     contact = uuid();
   const conv = "SELECT v.id FROM conversations v JOIN contact_identities i ON i.organization_id=v.organization_id AND i.contact=v.contact WHERE v.organization_id=? AND v.channel=? AND i.id=?";
   try {
-    await batch(e, [q("INSERT INTO incoming_events(organization_id,id,channel,kind) VALUES(?,?,?,?)", external, c, body ? 'text' : 'media'), q("INSERT INTO contacts(organization_id,id,name) SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM contact_identities WHERE organization_id=? AND id=?)", contact, name || from, o, from), q("INSERT OR IGNORE INTO contact_identities(organization_id,id,contact) VALUES(?,?,?)", from, contact), q(`INSERT INTO conversations(organization_id,id,channel,contact,last_in,mode,unread)
- SELECT ?,?,?,contact,min(?,unixepoch()),?,1 FROM contact_identities WHERE organization_id=? AND id=?
+    await batch(e, [q("INSERT INTO incoming_events(organization_id,id,channel,kind) VALUES(?,?,?,?)", external, c, body ? 'text' : 'media'), q("INSERT INTO contacts(organization_id,id,name) SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM contact_identities WHERE organization_id=? AND id=?)", contact, name || from, o, from), q("INSERT OR IGNORE INTO contact_identities(organization_id,id,contact) VALUES(?,?,?)", from, contact), q(`INSERT INTO conversations(organization_id,id,channel,contact,last_in,mode,unread,handoff)
+ SELECT ?,?,?,contact,min(?,unixepoch()),?,1,? FROM contact_identities WHERE organization_id=? AND id=?
  ON CONFLICT(organization_id,channel,contact) DO UPDATE SET last_in=max(last_in,excluded.last_in),updated=unixepoch(),unread=unread+1,
+ handoff=CASE WHEN excluded.mode='human' AND mode!='human' THEN 'media' ELSE handoff END,
+ preference=CASE WHEN mode='closed' THEN 'ai' ELSE preference END,
  mode=CASE WHEN excluded.mode='human' THEN 'human' WHEN mode='closed' THEN 'ai' ELSE mode END,
- version=version+CASE WHEN excluded.mode='human' OR mode='closed' THEN 1 ELSE 0 END`, uuid(), c, time, body ? 'ai' : 'human', o, from), q(`INSERT INTO messages(organization_id,id,conversation,external,body,author,status) VALUES(?,?,(${conv}),?,?,'contact','received')`, id, o, c, from, external, body || 'Conteúdo não suportado • Atendimento humano necessário'), q(`INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'ai' FROM conversations WHERE organization_id=? AND id=(${conv}) AND mode='ai'`, id, o, o, c, from)]).then(async r => {
+ version=version+CASE WHEN excluded.mode='human' OR mode='closed' THEN 1 ELSE 0 END`, uuid(), c, time, body ? 'ai' : 'human', body?null:'media',o, from), q(`INSERT INTO messages(organization_id,id,conversation,external,body,author,status) VALUES(?,?,(${conv}),?,?,'contact','received')`, id, o, c, from, external, body || 'Conteúdo não suportado • Atendimento humano necessário'), q(`INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'ai' FROM conversations WHERE organization_id=? AND id=(${conv}) AND mode='ai' AND transport IS NULL`, id, o, o, c, from)]).then(async r => {
+      await notifyInbox(e,o,undefined,id);
       if (r[5].meta.changes) await publish(e, o, id);
     });
   } catch (err) {
@@ -76,9 +87,18 @@ export async function delivery(e: Env, phone: string, id: string, status: string
     !await query(e, e.TEST_ORG)("SELECT 1 FROM channels WHERE organization_id=? AND phone=?",phone).first())) return;
   const rank = ['accepted', 'sent', 'failed', 'delivered', 'read'];
   if (!rank.includes(status)) return;
-  await e.DB.prepare(`UPDATE messages SET status=? WHERE organization_id=(SELECT organization_id FROM channels WHERE phone=?) AND external=? AND author!='contact' AND status IN ('${rank.slice(0, rank.indexOf(status)).join("','")}')`).bind(status, phone, id).run();
+  const changed=await e.DB.prepare(`UPDATE messages SET status=? WHERE organization_id=(SELECT organization_id FROM channels WHERE phone=?) AND external=? AND author!='contact' AND status IN ('${rank.slice(0, rank.indexOf(status)).filter(s=>s!=='failed').join("','")}') RETURNING organization_id,conversation,id`).bind(status, phone, id).first<{organization_id:string,conversation:string,id:string}>();
+  if(changed){
+    const {organization_id:o,conversation:v}=changed
+    if(status==='failed')await query(e,o)(`UPDATE conversations SET transport='failed',diagnostic=NULL,version=version+1
+      WHERE organization_id=?1 AND id=?2 AND transport IS NULL AND EXISTS(
+      SELECT 1 FROM pending_jobs j WHERE j.organization_id=?1 AND j.conversation=?2 AND j.version=conversations.version AND (j.id=?3 OR j.lease=?3))`,v,changed.id).run()
+    await notifyInbox(e,o,v)
+  }
 }
 export async function takeover(e: Env, o: string, id: string, mode: string, user: string) {
   const q = query(e, o);
-  return batch(e, [q("UPDATE conversations SET mode=?2,owner=?3,version=version+1,updated=unixepoch() WHERE organization_id=?1 AND id=?4", mode, mode === 'human' ? user : null, id), q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? FROM conversations WHERE organization_id=? AND id=?", uuid(), mode + ':' + id, user, o, id)]);
+  const result=await batch(e, [q("UPDATE conversations SET mode=?2,preference=?2,owner=?3,handoff=NULL,version=version+1,updated=unixepoch() WHERE organization_id=?1 AND id=?4 AND (?2!='ai' OR transport IS NULL)", mode, mode === 'human' ? user : null, id), q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? WHERE changes()=1", uuid(), mode + ':' + id, user)]);
+  if(result[0].meta.changes)await notifyInbox(e,o,id)
+  return result
 }

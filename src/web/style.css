@@ -1,6 +1,6 @@
 @import "tailwindcss" source("./");
 :root{
- --primary:#f36b21;--primary-hover:#db5815;--primary-light:#fff1e8;--secondary:#104c5c;
+ --primary:#FE7504;--primary-hover:#db5815;--primary-light:#fff1e8;--secondary:#022F65;
  --background:#f7f8fa;--card:#ffffff;--raised:#ffffff;--border:#e9ebef;
  --foreground:#212529;--text-secondary:#6b7280;--muted:#626976;--ring:#104c5c;
  --positive:#16c784;--caution:#eab308;--danger:#dc2626;--info:#3b82f6;
@@ -72,6 +72,9 @@ aside .filters{padding:16px;gap:8px}
 .count{width:20px;height:20px;font-size:12px;background:var(--button);color:var(--on);margin-left:auto}
 .empty{align-items:center;justify-content:center;gap:8px}
 .empty svg{width:36px;height:36px;color:var(--ring)}
+.delivery-alert{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;background:var(--card);border-left:4px solid var(--primary);font-size:13px;max-height:35%;overflow:auto}
+.delivery-alert a{color:var(--button);text-decoration:underline}
+.delivery-alert small{flex:1 0 60%}
 .actions{padding:4px 12px;font-size:13px;gap:0;flex-wrap:wrap}
 .history{flex:1;overflow:auto;padding:20px;overflow-anchor:none}
 article{width:fit-content;max-width:84%;background:var(--card);border:1px solid var(--border);padding:8px 12px;border-radius:2px 12px 12px;margin-bottom:12px;white-space:pre-wrap;overflow-wrap:anywhere}

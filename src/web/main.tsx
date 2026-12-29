@@ -1,13 +1,16 @@
-﻿import {Channel} from './whatsapp'
+import {useFeed} from './live'
+import {Studio} from './studio'
+import {Library, ShoppingBag, Columns3,CalendarDays,Plug,Activity} from 'lucide-react'
+import {Channel} from './whatsapp'
 import { Badge, Breadcrumb, Card, DataTable, Distribution, DrawerForm, Dropdown, EmptyState, KPI, Palette, Select, Textarea, Toast } from './components/ui/patterns'
 import { CheckCheck, Plus, Pencil } from 'lucide-react'
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LayoutDashboard, MessagesSquare, Radio, Bot, Users, PanelLeft, LogOut, ArrowRight, Building2, ChevronDown, RefreshCw, TriangleAlert } from 'lucide-react';
 import { Brand, Theme, Button, Input, Skeleton, api, type Context, type Org } from './ui';
 import { Inbox } from './inbox';
 import './style.css';
-const nav = [['Visão geral', LayoutDashboard], ['Omnichat', MessagesSquare], ['WhatsApp', Radio], ['Agente IA', Bot], ['Equipa', Users]] as const;
+const nav = [['Visão geral', LayoutDashboard], ['Omnichat', MessagesSquare], ['WhatsApp', Radio], ['Agentes IA', Bot], ['Equipa', Users], ['Conhecimento',Library], ['Catálogo',ShoppingBag], ['Pipeline e vendas',Columns3], ['Agendamentos',CalendarDays], ['Integrações',Plug], ['Consumo',Activity]] as const;
 function App() {
   const [local, setLocal] = useState(false),
     [ready, setReady] = useState(false),
@@ -110,7 +113,8 @@ function App() {
  <Button title="Actualizar" onClick={() => refresh(revision + 1)}><RefreshCw /></Button><Theme />{logout}</header>
  {page === 1 ? <Inbox {...ctx} revision={revision} /> : <div className="content" key={page + '-' + revision}>
  {page>1&&<h1 className="mb-4">{nav[page][0]}</h1>}
- {page === 0 ? <Dashboard {...ctx} go={go} /> : page === 4 ? <Team org={org} notify={message=>{fail(false);show(message)}} /> : <Settings {...ctx} agentPage={page === 3} />}
+ {(page===3||page>=5)&&<Studio {...ctx} section={['','','','profiles','','documents','services','pipeline','agenda','integrations','diagnostics'][page]}/>}
+ {page>=5?null:page === 0 ? <Dashboard {...ctx} go={go} /> : page === 4 ? <Team org={org} notify={message=>{fail(false);show(message)}} /> : <Settings {...ctx} agentPage={page === 3} />}
  </div>}</div></div>}
  </div>;
 }
@@ -122,9 +126,10 @@ function Dashboard({
   go: (n: number) => void;
 }) {
   const [data, set] = useState<Record<string, number>>();
-  useEffect(() => {
-    run(async () => set(await api('o/' + org.id + '/dashboard')));
-  }, []);
+  const latest=useRef(0)
+  async function update(){const n=++latest.current;const result=await api<Record<string,number>>('o/'+org.id+'/dashboard');if(n===latest.current)set(result)}
+  useFeed(org.id,update,false)
+  useEffect(()=>{run(update)},[org.id]);
   return <>
     <div className="line"><div><h1>Visão geral</h1><p>{org.name} · WhatsApp</p></div>
       <Button className="primary" onClick={()=>go(1)}><MessagesSquare/>Abrir conversas</Button></div>
@@ -142,7 +147,7 @@ function Dashboard({
       <Card className="stack"><h2>Distribuição das conversas</h2>
         {!data?<Skeleton/>:data.total?<Distribution total={data.total} rows={[['Com IA',data.ai],['Com a equipa',data.human],['Encerradas',data.closed]]}/>:
           <EmptyState>Receba a primeira mensagem pelo canal WhatsApp.</EmptyState>}
-        {!!data?.issues&&<p className="error flex gap-2"><TriangleAlert/>{data.issues} envio(s) com falha ou resultado incerto. Confira o histórico.</p>}
+        {!!data?.issues&&<p className="error flex gap-2"><TriangleAlert/>{data.issues} conversa(s) com envio suspenso. Confira o histórico.</p>}
       </Card>
     </div>
   </>

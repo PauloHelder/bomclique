@@ -1,0 +1,61 @@
+.studio {
+  margin-bottom: 24px;
+}
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 16px;
+}
+.board {
+  display: flex;
+  overflow: auto;
+  gap: 14px;
+  padding-bottom: 16px;
+  scroll-snap-type: x proximity;
+}
+.board > section {
+  background: var(--background);
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  min-height: 150px;
+  flex: 1 0 230px;
+  scroll-snap-align: start;
+}
+.board h3 {
+  font-size: 14px;
+  color: var(--button);
+  margin-bottom: 14px;
+}
+.board article,
+.board .card {
+  margin-bottom: 10px;
+  border-top: 3px solid var(--primary);
+}
+.trial {
+  overflow: auto;
+  max-height: 300px;
+  white-space: pre-line;
+}
+.trial > div {
+  padding: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.trial summary {
+  cursor: pointer;
+  color: var(--button);
+}
+.studio .line {
+  flex-wrap: wrap;
+}
+.shell nav {
+  overflow: auto;
+}
+@media (max-width: 900px) {
+  .shell nav {
+    justify-content: flex-start;
+  }
+  .shell nav button {
+    flex: none;
+  }
+}
