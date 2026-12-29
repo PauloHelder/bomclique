@@ -1,5 +1,5 @@
 import { batch, publish, query, uuid, type Env } from './core';
-import { answer, FakeWhatsAppProvider, MetaWhatsAppProvider, type WhatsAppProvider } from './providers';
+import { answer, FakeWhatsAppProvider, MetaWhatsAppProvider, sendFailure, type WhatsAppProvider } from './providers';
 export async function consume(e: Env, id: string, provider: WhatsAppProvider = e.MODE === 'local' ? new FakeWhatsAppProvider() : new MetaWhatsAppProvider(e)) {
   const lease = uuid();
   const job = await e.DB.prepare(`UPDATE pending_jobs SET state='working',tries=tries+1,lease=?,due=unixepoch()+90
@@ -52,22 +52,30 @@ export async function consume(e: Env, id: string, provider: WhatsAppProvider = e
     await finish('cancelled', 'paused').run();
     return;
   }
-  let external: string | null = null,
-    state = 'unknown';
+  let outcome: Awaited<ReturnType<WhatsAppProvider['send']>>;
   try {
-    external = await provider.send(data.phone, data.recipient, text);
-    state = external ? 'accepted' : tries < 3 ? 'retry' : 'failed';
+    outcome = await provider.send(data.phone, data.recipient, text);
   } catch {
-    state = 'unknown';
+    outcome = sendFailure(null);
   }
-  const result = [q("UPDATE outbound_attempts SET state=?2 WHERE organization_id=?1 AND id=?3", state, lease), q("UPDATE pending_jobs SET state=?2,due=unixepoch()+?3 WHERE organization_id=?1 AND id=?4 AND lease=?5", state, 60 * 2 ** tries, id, lease), q("UPDATE conversations SET updated=unixepoch() WHERE organization_id=? AND id=?", v)];
+  const external = typeof outcome === 'string' && outcome ? outcome : null;
+  const failure = typeof outcome === 'string' ? (external ? null : sendFailure(null)) : outcome;
+  const state = !failure ? 'accepted' : failure.category === 'unknown' ? 'unknown'
+    : failure.category === 'transient' && tries < 3 ? 'retry' : 'failed';
+  const result = [
+    q("UPDATE outbound_attempts SET state=?2 WHERE organization_id=?1 AND id=?3", state, lease),
+    q("UPDATE pending_jobs SET state=?2,due=unixepoch()+?3,reason=?4 WHERE organization_id=?1 AND id=?5 AND lease=?6",
+      state, 60 * 2 ** tries, failure ? JSON.stringify(failure) : null, id, lease),
+    q("UPDATE conversations SET updated=unixepoch() WHERE organization_id=? AND id=?", v)
+  ];
   if (kind === 'human') result.push(q("UPDATE messages SET status=?2,external=?3 WHERE organization_id=?1 AND id=?4", state, external, id));else if (state !== 'retry') result.push(q("INSERT INTO messages(organization_id,id,conversation,body,author,status,external) VALUES(?,?,?,?,'ai',?,?)", lease, v, text, state, external));
   if (['unknown', 'failed'].includes(state)) result.push(q("UPDATE conversations SET mode='human',version=version+1 WHERE organization_id=? AND id=? AND version=?", v, version));
   await batch(e, result);
   console.log(JSON.stringify({
     job: id,
     state,
-    tries
+    tries,
+    ...(failure && { diagnostic: failure })
   }));
 }
 export async function reconcile(e: Env) {
@@ -87,7 +95,7 @@ export async function reconcile(e: Env) {
   } of rows.results) {
     const q = query(e, o);
     const next = state === 'sending' ? 'unknown' : tries >= 3 ? 'failed' : 'ready';
-    const updates = [q("UPDATE pending_jobs SET state=?2,due=unixepoch()+120 WHERE organization_id=?1 AND id=?3 AND state=?4 AND due<=unixepoch()", next, id, state)];
+    const updates = [q("UPDATE pending_jobs SET state=?2,due=unixepoch()+120,reason=COALESCE(?3,reason) WHERE organization_id=?1 AND id=?4 AND state=?5 AND due<=unixepoch()", next, next === 'unknown' ? JSON.stringify(sendFailure(null)) : null, id, state)];
     if (next === 'unknown') updates.push(q("UPDATE outbound_attempts SET state='unknown' WHERE organization_id=? AND id=? AND state='sending'", lease));
     if (next !== 'ready') updates.push(q(`UPDATE conversations SET mode='human',version=version+1 WHERE organization_id=? AND EXISTS(
  SELECT 1 FROM pending_jobs j WHERE j.organization_id=conversations.organization_id AND j.conversation=conversations.id

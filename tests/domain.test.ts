@@ -3,6 +3,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { receive, takeover, delivery, type Env } from '../src/server/core';
 import { consume, reconcile } from '../src/server/jobs';
+import { MetaWhatsAppProvider, sendFailure } from '../src/server/providers';
 import { webhook } from '../src/server/webhook';
 let db: DatabaseSync, e: Env;
 const send = vi.fn(async (_id: string) => {});
@@ -195,7 +196,7 @@ test.each([true, false])('erro ambíguo %s', async ambiguous => {
   const provider = {
     send: vi.fn(async () => {
       if (ambiguous) throw Error();
-      return null;
+      return sendFailure(429);
     })
   };
   for (let i = 0; i < 4; i++) {
@@ -205,6 +206,55 @@ test.each([true, false])('erro ambíguo %s', async ambiguous => {
   }
   expect(provider.send).toHaveBeenCalledTimes(ambiguous ? 1 : 3);
   expect(one('pending_jobs').state).toBe(ambiguous ? 'unknown' : 'failed');
+});
+test.each([
+  [400, 131030, 'permanent', 'failed', 1],
+  [429, 130429, 'transient', 'failed', 3],
+  [503, 131000, 'unknown', 'unknown', 1],
+  [200, 131000, 'unknown', 'unknown', 1]
+] as const)('Meta HTTP %i: diagnóstico e reentrega da fila', async (status, code, category, state, count) => {
+  await incoming();
+  const secret = 'token-privado 244999999999 mensagem-privada';
+  const fetchMock = vi.fn(async () => Response.json({
+    error: {code, error_subcode: 42, message: secret, error_data: {details: secret}}
+  }, {status}));
+  vi.stubGlobal('fetch', fetchMock);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const provider = new MetaWhatsAppProvider({...e, TEST_PHONE_ID:'fake0', META_TOKEN:secret});
+    for (let n = 0; n < 4; n++) {
+      await Promise.all([consume(e, id(), provider), consume(e, id(), provider)]);
+      db.exec('UPDATE pending_jobs SET due=0');
+      await reconcile(e);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(count);
+    expect(one('pending_jobs')).toMatchObject({state, tries: count});
+    const diagnostic = {category, httpStatus: status, metaCode: code, metaSubcode: 42};
+    expect(JSON.parse(String(one('pending_jobs').reason))).toEqual(diagnostic);
+    expect(one('conversations').mode).toBe('human');
+    expect(one("messages WHERE author='ai'").status).toBe(state);
+    expect(db.prepare('SELECT * FROM outbound_attempts').all()).toHaveLength(count);
+    expect(log.mock.calls.map(([s]) => JSON.parse(s).diagnostic).filter(Boolean)).toEqual(Array(count).fill(diagnostic));
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/token-privado|244999999999|mensagem-privada|person|8h/);
+  } finally {
+    log.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+test('recusa transitória seguida de sucesso limpa o erro e bloqueia duplicados', async () => {
+  await incoming();
+  const provider = {send: vi.fn().mockResolvedValueOnce(sendFailure(429)).mockResolvedValue('wamid.test')};
+  await consume(e, id(), provider);
+  await reconcile(e);
+  await consume(e, id(), provider);
+  expect(provider.send).toHaveBeenCalledTimes(1);
+  db.exec('UPDATE pending_jobs SET due=0');
+  await reconcile(e);
+  await consume(e, id(), provider);
+  await consume(e, id(), provider);
+  expect(provider.send).toHaveBeenCalledTimes(2);
+  expect(one('pending_jobs')).toMatchObject({state:'accepted', reason:null});
+  expect(one("messages WHERE author='ai'").external).toBe('wamid.test');
 });
 test('alterar a organização autorizada impede recepção e envio anteriores',async()=>{
   await incoming()
