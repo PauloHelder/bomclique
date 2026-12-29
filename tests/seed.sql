@@ -1,0 +1,10 @@
+INSERT OR IGNORE INTO organizations(id,name) VALUES('demo0','Sorriso Prime');
+INSERT OR IGNORE INTO channels(organization_id,id,phone) VALUES('demo0','main','fake0');
+INSERT OR IGNORE INTO agents(organization_id,id,name,instructions,active) VALUES('demo0','main','Lia','Atendimento administrativo em Luanda',1);
+INSERT OR IGNORE INTO knowledge_sources(organization_id,id,name) VALUES('demo0','main','FAQ');
+INSERT OR IGNORE INTO knowledge_items(organization_id,id,source,question,answer,keywords) VALUES('demo0','hours','main','Qual é o horário?','De segunda a sexta, das 8h às 18h.','horario');
+INSERT OR IGNORE INTO organizations(id,name) VALUES('demo1','Estúdio Horizonte');
+INSERT OR IGNORE INTO channels(organization_id,id,phone) VALUES('demo1','main','fake1');
+INSERT OR IGNORE INTO agents(organization_id,id,name,instructions,active) VALUES('demo1','main','Lia','Atendimento administrativo em Luanda',1);
+INSERT OR IGNORE INTO knowledge_sources(organization_id,id,name) VALUES('demo1','main','FAQ');
+INSERT OR IGNORE INTO knowledge_items(organization_id,id,source,question,answer,keywords) VALUES('demo1','hours','main','Qual é o horário?','Das 9h às 17h.','horario');

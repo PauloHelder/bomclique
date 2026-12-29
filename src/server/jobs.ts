@@ -1,0 +1,98 @@
+import { batch, publish, query, uuid, type Env } from './core';
+import { answer, FakeWhatsAppProvider, MetaWhatsAppProvider, type WhatsAppProvider } from './providers';
+export async function consume(e: Env, id: string, provider: WhatsAppProvider = e.MODE === 'local' ? new FakeWhatsAppProvider() : new MetaWhatsAppProvider(e)) {
+  const lease = uuid();
+  const job = await e.DB.prepare(`UPDATE pending_jobs SET state='working',tries=tries+1,lease=?,due=unixepoch()+90
+ WHERE id=? AND state='ready' AND tries<3 RETURNING *`).bind(lease, id).first<{
+    organization_id: string;
+    conversation: string;
+    kind: string;
+    version: number;
+    tries: number;
+  }>();
+  if (!job) return;
+  const {
+      organization_id: o,
+      conversation: v,
+      kind,
+      version,
+      tries
+    } = job,
+    q = query(e, o);
+  console.log(JSON.stringify({
+    job: id,
+    tries,
+    state: 'working',
+    queue_read: 1
+  }));
+  const data = await q(`SELECT i.id recipient,c.phone,m.body FROM conversations x
+ JOIN channels c ON c.organization_id=x.organization_id AND c.id=x.channel
+ JOIN contact_identities i ON i.organization_id=x.organization_id AND i.contact=x.contact
+ JOIN messages m ON m.organization_id=x.organization_id AND m.conversation=x.id
+ WHERE x.organization_id=? AND x.id=? AND x.version=? AND x.mode=? AND m.id=? AND x.last_in>unixepoch()-86400`, v, version, kind, id).first<{
+    recipient: string;
+    phone: string;
+    body: string;
+  }>();
+  const finish = (state: string, reason: string) => q("UPDATE pending_jobs SET state=?2,reason=?3 WHERE organization_id=?1 AND id=?4 AND lease=?5 AND state='working'", state, reason, id, lease);
+  if (!data || (e.MODE !== 'local' && (o !== e.TEST_ORG || data.phone !== e.TEST_PHONE_ID))) {
+    await finish('cancelled', 'version/window/channel').run();
+    return;
+  }
+  const text = kind === 'ai' ? await answer(e, o, data.body, v) : data.body;
+  if (!text) {
+    await batch(e, [finish('handoff', 'FAQ/AI'), q(`UPDATE conversations SET mode='human',version=version+1 WHERE organization_id=? AND id=? AND version=? AND EXISTS(SELECT 1 FROM pending_jobs WHERE organization_id=? AND id=? AND lease=? AND state='handoff')`, v, version, o, id, lease)]);
+    return;
+  }
+  // A transição atómica para sending é o início do envio.
+  const locked = await batch(e, [q(`UPDATE pending_jobs SET state='sending',due=unixepoch()+90 WHERE organization_id=? AND id=? AND lease=? AND state='working'
+ AND EXISTS(SELECT 1 FROM conversations WHERE organization_id=? AND id=? AND version=? AND mode=? AND last_in>unixepoch()-86400)
+ AND (kind='human' OR EXISTS(SELECT 1 FROM agents WHERE organization_id=? AND active=1))`, id, lease, o, v, version, kind, o), q("INSERT INTO outbound_attempts(organization_id,id,job,state) SELECT ?,?,?,'sending' WHERE changes()=1", lease, id)]);
+  if (!locked[0].meta.changes) {
+    await finish('cancelled', 'paused').run();
+    return;
+  }
+  let external: string | null = null,
+    state = 'unknown';
+  try {
+    external = await provider.send(data.phone, data.recipient, text);
+    state = external ? 'accepted' : tries < 3 ? 'retry' : 'failed';
+  } catch {
+    state = 'unknown';
+  }
+  const result = [q("UPDATE outbound_attempts SET state=?2 WHERE organization_id=?1 AND id=?3", state, lease), q("UPDATE pending_jobs SET state=?2,due=unixepoch()+?3 WHERE organization_id=?1 AND id=?4 AND lease=?5", state, 60 * 2 ** tries, id, lease), q("UPDATE conversations SET updated=unixepoch() WHERE organization_id=? AND id=?", v)];
+  if (kind === 'human') result.push(q("UPDATE messages SET status=?2,external=?3 WHERE organization_id=?1 AND id=?4", state, external, id));else if (state !== 'retry') result.push(q("INSERT INTO messages(organization_id,id,conversation,body,author,status,external) VALUES(?,?,?,?,'ai',?,?)", lease, v, text, state, external));
+  if (['unknown', 'failed'].includes(state)) result.push(q("UPDATE conversations SET mode='human',version=version+1 WHERE organization_id=? AND id=? AND version=?", v, version));
+  await batch(e, result);
+  console.log(JSON.stringify({
+    job: id,
+    state,
+    tries
+  }));
+}
+export async function reconcile(e: Env) {
+  const rows = await e.DB.prepare("SELECT id,organization_id,state,lease,tries FROM pending_jobs WHERE state IN ('ready','retry','working','sending') AND due<=unixepoch() ORDER BY due LIMIT 8").all<{
+    id: string;
+    organization_id: string;
+    state: string;
+    lease: string;
+    tries: number;
+  }>();
+  for (const {
+    id,
+    organization_id: o,
+    state,
+    lease,
+    tries
+  } of rows.results) {
+    const q = query(e, o);
+    const next = state === 'sending' ? 'unknown' : tries >= 3 ? 'failed' : 'ready';
+    const updates = [q("UPDATE pending_jobs SET state=?2,due=unixepoch()+120 WHERE organization_id=?1 AND id=?3 AND state=?4 AND due<=unixepoch()", next, id, state)];
+    if (next === 'unknown') updates.push(q("UPDATE outbound_attempts SET state='unknown' WHERE organization_id=? AND id=? AND state='sending'", lease));
+    if (next !== 'ready') updates.push(q(`UPDATE conversations SET mode='human',version=version+1 WHERE organization_id=? AND EXISTS(
+ SELECT 1 FROM pending_jobs j WHERE j.organization_id=conversations.organization_id AND j.conversation=conversations.id
+ AND j.version=conversations.version AND j.id=? AND j.state=?)`, id, next));
+    const r = await batch(e, updates);
+    if (next === 'ready' && r[0].meta.changes) await publish(e, o, id);
+  }
+}

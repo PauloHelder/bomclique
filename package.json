@@ -1,0 +1,40 @@
+{
+  "name": "bomclique",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm run build && wrangler dev --local",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "db:seed": "wrangler d1 execute DB --local --file tests/seed.sql",
+    "check:staging": "node scripts/check-staging.mjs",
+    "predeploy": "npm run check:staging && npm run typecheck && npm run check:web && npm test",
+    "deploy": "npm run build && wrangler deploy --env staging",
+    "dry": "npm run build && wrangler deploy --env staging --dry-run",
+    "setup": "node scripts/setup.mjs",
+    "check:web": "tsc --project tsconfig.web.json"
+  },
+  "dependencies": {
+    "better-auth": "^1.5.0",
+    "drizzle-orm": "^0.45.1",
+    "hono": "^4.12.0",
+    "lucide-react": "^1.0.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "@tailwindcss/vite": "^4.2.4",
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "tailwindcss": "^4.2.4",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.10",
+    "vitest": "^4.1.8",
+    "wrangler": "^4.80.0"
+  }
+}

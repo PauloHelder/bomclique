@@ -1,0 +1,106 @@
+{
+  "main": "src/server/index.ts",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "assets": {
+    "directory": "dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*"
+    ]
+  },
+  "triggers": {
+    "crons": [
+      "*/5 * * * *"
+    ]
+  },
+  "name": "bomclique-local",
+  "vars": {
+    "MODE": "local",
+    "BASE_URL": "http://localhost:8787",
+    "MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
+    "DAILY_AI": "40",
+    "GRAPH_VERSION": "v23.0"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "bomclique-local",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "QUEUE",
+        "queue": "bomclique-local"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "bomclique-local",
+        "max_batch_size": 1,
+        "max_retries": 3
+      }
+    ]
+  },
+  "ratelimits": [
+    {
+      "name": "LIMIT",
+      "namespace_id": "9101",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    }
+  ],
+  "env": {
+    "staging": {
+      "name": "bomclique-staging",
+      "vars": {
+        "MODE": "staging",
+        "BASE_URL": "https://bomclique-staging.SUBDOMAIN.workers.dev",
+        "MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
+        "DAILY_AI": "40",
+        "GRAPH_VERSION": "v23.0"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "bomclique-staging",
+          "database_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ],
+      "queues": {
+        "producers": [
+          {
+            "binding": "QUEUE",
+            "queue": "bomclique-staging"
+          }
+        ],
+        "consumers": [
+          {
+            "queue": "bomclique-staging",
+            "max_batch_size": 1,
+            "max_retries": 3
+          }
+        ]
+      },
+      "ai": {
+        "binding": "AI"
+      },
+      "ratelimits": [
+        {
+          "name": "LIMIT",
+          "namespace_id": "9102",
+          "simple": {
+            "limit": 60,
+            "period": 60
+          }
+        }
+      ]
+    }
+  }
+}
