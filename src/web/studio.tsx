@@ -211,10 +211,10 @@ export function Studio({ org, run, local, section }: Context & { section: string
               <small>
                 {tools[r.tool as keyof typeof tools]} {r.reason}
               </small>
-              {r.sources.map((s) => (
-                <details key={s.id}>
+              {r.sources.map((s, index) => (
+                <details key={s.id + index}>
                   <summary>{s.title}</summary>
-                  {s.text}
+                  <div style={{ whiteSpace: 'pre-wrap' }}>{s.text}</div>
                 </details>
               ))}
               {search && !r.sources.length && <p>Sem evidência.</p>}

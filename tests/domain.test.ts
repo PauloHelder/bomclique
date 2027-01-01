@@ -636,13 +636,13 @@ test('B • contexto limitado e saída estruturada sem chamadas por documentos',
       response: { tool: 'search_knowledge', query: 'limites', service: '', quantity: 1 },
     })
     .mockResolvedValueOnce({
-      response: { source: 0, excerpt: 'Limites semanais de utilização.', opening: 'direct' },
+      response: { answer: 'Os limites de utilização são semanais.', citations: [0] },
     });
   e.AI = { run } as unknown as Ai;
   await incoming('Quais os limites?', uuid());
   const send = vi.fn(async () => 'wamid.test');
   await consume(e, id(), { send });
-  expect(send).toHaveBeenCalledWith('fake0', 'person', 'Limites semanais de utilização.');
+  expect(send).toHaveBeenCalledWith('fake0', 'person', 'Os limites de utilização são semanais.');
   expect(run).toHaveBeenCalledTimes(2);
   expect(one('orders')).toBeUndefined();
 });
@@ -705,4 +705,101 @@ test('D • callback OAuth vinculado ao administrador, expiração, uso único e
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+import { sections, validAnswer } from '../src/server/rag';
+
+const timetable = `## Horários de funcionamento
+| Dias | Horário |
+| --- | --- |
+| Segunda a sexta | 08h00–18h00 |
+| Sábado | 08h00–14h00 |
+| Domingo | Encerrado |
+| Feriados | Mediante confirmação |`;
+const hoursReply = 'Atendemos de segunda a sexta das 08h00 às 18h00 e sábado das 08h00 às 14h00. Domingo encerrado. Feriados mediante confirmação.';
+
+test('RAG • preserva intervalos e condições do Bom Sorriso sem exigir condições de outros serviços', () => {
+  const evidence = [timetable + '\nImplantes apenas mediante avaliação.'];
+  const check = (answer: string) => validAnswer('Qual o horário?', answer, evidence);
+  expect(check(hoursReply)).toBe(true);
+  expect(check(hoursReply.replaceAll(' às ', '–'))).toBe(true);
+  for (const answer of [hoursReply.replace('18h00', '14h00').replace('14h00.', '18h00.'),
+    hoursReply.replace('Domingo encerrado.', ''), hoursReply.replace(' mediante confirmação', ''),
+    hoursReply.replace('Feriados mediante confirmação.', ''), hoursReply.replace('encerrado', 'aberto')])
+    expect(check(answer)).toBe(false);
+});
+
+test('RAG • associa o preço à consulta indicada na pergunta e na resposta', () => {
+  const general = 'Consulta geral = 15.000 Kz';
+  const specialist = 'Consulta de especialidade = 25.000 Kz';
+  for (const evidence of [[general, specialist], [general + '; ' + specialist], [general + ' e ' + specialist],
+    ['| Consulta geral | 15.000 Kz |\n| Consulta de especialidade | 25.000 Kz |']]) {
+    const check = (answer: string) => validAnswer('Quanto custa a consulta geral?', answer, evidence);
+    expect(check('A consulta geral custa 15.000 Kz.')).toBe(true);
+    expect(check('15.000 Kz')).toBe(true);
+    expect(check('25.000 Kz')).toBe(false);
+    expect(check('A consulta geral custa 25.000 Kz.')).toBe(false);
+    expect(validAnswer('Preços?', general + '; ' + specialist, evidence)).toBe(true);
+    expect(validAnswer('Preços?', 'Consulta geral = 25.000 Kz; Consulta de especialidade = 15.000 Kz', evidence)).toBe(false);
+  }
+});
+
+test('Bom Sorriso • Playground usa os dias e horas, mesmo com tabela entre chunks', async () => {
+  await setupBusiness();
+  const content = '# Clínica Bom Sorriso\n' + 'Apresentação. '.repeat(150) + '\n' + timetable +
+    '\n## Contactos\nFora do horário deixe mensagem.\n## Serviços\nOrtodontia e implantes.\nApenas mediante avaliação.';
+  await saveDocument(e, 'demo0', { title: 'Clínica Bom Sorriso', category: 'Prime', content });
+  await drain();
+  for (const input of ['Quais são os horários?', 'A que horas abrem e fecham?', 'Quando estão abertos?']) {
+    const [source] = await search(e, 'demo0', ['Prime'], input);
+    expect(source.text).toContain(timetable);
+    expect(source.text).not.toContain('deixe mensagem');
+  }
+  expect((await search(e, 'demo0', ['Prime'], 'Que tratamentos oferecem?'))[0].text)
+    .toContain('Ortodontia e implantes.\nApenas mediante avaliação.');
+  expect(await search(e, 'demo0', ['Prime'], 'Estacionamento?')).toEqual([]);
+  expect(await change('preview', { profile: one('profiles').id, input: 'Estacionamento?' }))
+    .toMatchObject({ tool: 'handoff_to_human' });
+  e.MODE = 'staging';
+  const run = vi.fn().mockResolvedValueOnce({
+    response: { tool: 'search_knowledge', query: 'horário', service: '', quantity: 1 },
+  }).mockResolvedValueOnce({ response: { answer: hoursReply, citations: [0] } });
+  e.AI = { run } as unknown as Ai;
+  expect(await change('preview', { profile: one('profiles').id, input: 'Quais são os horários?' }))
+    .toMatchObject({ reply: hoursReply, sources: [{ title: 'Clínica Bom Sorriso', text: expect.stringContaining(timetable) }] });
+});
+
+test('RAG • rejeita cabeçalhos, dias incompletos, invenções e perda de condições', () => {
+  expect(sections('## Horários\n| Dia | Hora |\n| --- | --- |')).toEqual([]);
+  for (const reply of ['Dias Horário', 'Atendemos de segunda a sexta das 08:00 às 18:00.',
+    hoursReply.replace('08h00', '09h00'), hoursReply.replace('18h00', '20h00')])
+    expect(validAnswer('Horários?', reply, [timetable])).toBe(false);
+  const evidence = ['Implantes apenas mediante avaliação.'];
+  expect(validAnswer('Implantes?', 'Temos implantes.', evidence)).toBe(false);
+  expect(validAnswer('Implantes?', 'Temos implantes apenas mediante avaliação.', evidence)).toBe(true);
+  expect(validAnswer('Preço?', 'Custa 500 Kz.', evidence)).toBe(false);
+  const services = ['Ortodontia mediante avaliação.', 'Implantes apenas para adultos.'];
+  expect(validAnswer('Implantes?', 'Implantes apenas para adultos.', services)).toBe(true);
+  expect(validAnswer('Serviços?', 'Implantes mediante avaliação e ortodontia apenas para adultos.', services)).toBe(false);
+});
+
+test('Playground • combina fontes de serviços e rejeita citações inexistentes', async () => {
+  await setupBusiness();
+  for (const content of ['Ortodontia mediante avaliação.', 'Implantes apenas para adultos.']) {
+    await saveDocument(e, 'demo0', { title: 'Guia', category: 'Prime', content });
+  }
+  await drain();
+  e.MODE = 'staging';
+  const input = 'Ortodontia e implantes?';
+  const preview = () => change('preview', { profile: one('profiles').id, input });
+  const answer = 'Temos ortodontia mediante avaliação e implantes apenas para adultos.';
+  const proposal = { response: { tool: 'search_knowledge', query: input, service: '', quantity: 1 } };
+  const run = vi.fn()
+    .mockResolvedValueOnce(proposal)
+    .mockResolvedValueOnce({ response: { answer, citations: [0, 1] } })
+    .mockResolvedValueOnce(proposal)
+    .mockResolvedValueOnce({ response: { answer, citations: [3] } });
+  e.AI = { run } as unknown as Ai;
+  expect(await preview()).toMatchObject({ reply: answer, sources: [{ title: 'Guia' }, { title: 'Guia' }] });
+  expect(await preview()).toMatchObject({ tool: 'handoff_to_human' });
 });
