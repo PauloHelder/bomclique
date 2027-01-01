@@ -709,14 +709,40 @@ test('D • callback OAuth vinculado ao administrador, expiração, uso único e
 
 import { sections, validAnswer } from '../src/server/rag';
 
-// Synthetic schedule, unrelated to production data.
 const timetable = `## Horários de funcionamento
 | Dias | Horário |
 | --- | --- |
-| Segunda a sexta | 08:00 às 18:00 |
-| Sábado | 09:00 às 13:00 |
-| Domingo | Fechado |`;
-const hoursReply = 'Atendemos de segunda a sexta das 08:00 às 18:00 e sábado das 09:00 às 13:00. Domingo fechado.';
+| Segunda a sexta | 08h00–18h00 |
+| Sábado | 08h00–14h00 |
+| Domingo | Encerrado |
+| Feriados | Mediante confirmação |`;
+const hoursReply = 'Atendemos de segunda a sexta das 08h00 às 18h00 e sábado das 08h00 às 14h00. Domingo encerrado. Feriados mediante confirmação.';
+
+test('RAG • preserva intervalos e condições do Bom Sorriso sem exigir condições de outros serviços', () => {
+  const evidence = [timetable + '\nImplantes apenas mediante avaliação.'];
+  const check = (answer: string) => validAnswer('Qual o horário?', answer, evidence);
+  expect(check(hoursReply)).toBe(true);
+  expect(check(hoursReply.replaceAll(' às ', '–'))).toBe(true);
+  for (const answer of [hoursReply.replace('18h00', '14h00').replace('14h00.', '18h00.'),
+    hoursReply.replace('Domingo encerrado.', ''), hoursReply.replace(' mediante confirmação', ''),
+    hoursReply.replace('Feriados mediante confirmação.', ''), hoursReply.replace('encerrado', 'aberto')])
+    expect(check(answer)).toBe(false);
+});
+
+test('RAG • associa o preço à consulta indicada na pergunta e na resposta', () => {
+  const general = 'Consulta geral = 15.000 Kz';
+  const specialist = 'Consulta de especialidade = 25.000 Kz';
+  for (const evidence of [[general, specialist], [general + '; ' + specialist], [general + ' e ' + specialist],
+    ['| Consulta geral | 15.000 Kz |\n| Consulta de especialidade | 25.000 Kz |']]) {
+    const check = (answer: string) => validAnswer('Quanto custa a consulta geral?', answer, evidence);
+    expect(check('A consulta geral custa 15.000 Kz.')).toBe(true);
+    expect(check('15.000 Kz')).toBe(true);
+    expect(check('25.000 Kz')).toBe(false);
+    expect(check('A consulta geral custa 25.000 Kz.')).toBe(false);
+    expect(validAnswer('Preços?', general + '; ' + specialist, evidence)).toBe(true);
+    expect(validAnswer('Preços?', 'Consulta geral = 25.000 Kz; Consulta de especialidade = 15.000 Kz', evidence)).toBe(false);
+  }
+});
 
 test('Bom Sorriso • Playground usa os dias e horas, mesmo com tabela entre chunks', async () => {
   await setupBusiness();
@@ -746,12 +772,15 @@ test('Bom Sorriso • Playground usa os dias e horas, mesmo com tabela entre chu
 test('RAG • rejeita cabeçalhos, dias incompletos, invenções e perda de condições', () => {
   expect(sections('## Horários\n| Dia | Hora |\n| --- | --- |')).toEqual([]);
   for (const reply of ['Dias Horário', 'Atendemos de segunda a sexta das 08:00 às 18:00.',
-    hoursReply.replace('08:00', '09:00'), hoursReply.replace('18:00', '20:00')])
+    hoursReply.replace('08h00', '09h00'), hoursReply.replace('18h00', '20h00')])
     expect(validAnswer('Horários?', reply, [timetable])).toBe(false);
   const evidence = ['Implantes apenas mediante avaliação.'];
   expect(validAnswer('Implantes?', 'Temos implantes.', evidence)).toBe(false);
   expect(validAnswer('Implantes?', 'Temos implantes apenas mediante avaliação.', evidence)).toBe(true);
   expect(validAnswer('Preço?', 'Custa 500 Kz.', evidence)).toBe(false);
+  const services = ['Ortodontia mediante avaliação.', 'Implantes apenas para adultos.'];
+  expect(validAnswer('Implantes?', 'Implantes apenas para adultos.', services)).toBe(true);
+  expect(validAnswer('Serviços?', 'Implantes mediante avaliação e ortodontia apenas para adultos.', services)).toBe(false);
 });
 
 test('Playground • combina fontes de serviços e rejeita citações inexistentes', async () => {

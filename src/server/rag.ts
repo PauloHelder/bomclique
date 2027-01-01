@@ -50,44 +50,72 @@ export function schedule(text: string) {
   return rows.some(row => clock.test(row.join(' '))) ? rows : [];
 }
 
-const facts = (s: string) => norm(s).match(/\d+(?:[.:,h]\d+)*h?|[a-z]+/g) || [];
+const facts = (s: string): string[] => norm(s).match(/\d+(?:[.:,h]\d+)*h?|[a-z]+/g) || [];
 const common = new Set(('a as o os de do dos da das e em no na nos nas ao aos para por um uma que se com das ' +
-  'tem temos sao e esta estao ha nosso nossa nossos nossas clinica oferecemos inclui incluem ' +
+  'custa custam preco valor tem temos sao e esta estao ha nosso nossa nossos nossas clinica oferecemos inclui incluem ' +
   'atendemos atendimento funciona funcionamos abre abrem abrimos fecha fechamos encerra ' +
   'disponivel disponiveis pode ser realizamos servicos horario horarios entre ate').split(' '));
 const condition = /\b(nao|sem|apenas|so|exceto|excepto|mediante|sujeit[oa]s?|requer|salvo|obrigatori[oa]|depende|necessari[oa]|desde|minimo|maximo|se)\b/;
+const canonical = (s: string) => ' ' + facts(s).join(' ') + ' ';
+const clauses = (s: string) => s.split(/[!?;\n]|\.(?!\d)|,(?!\d)/).filter(c => c.trim());
+const subject = (s: string) => facts(s).filter(t => !common.has(t) &&
+  !/^(precos?|valores?|quanto|custa|custam|qual|quais)$/.test(t)).join(' ');
+
+// Keep each quantity and its unit attached to the subject in the same row or clause.
+function validQuantities(question: string, answer: string, source: string) {
+  const claims = (text: string) => clauses(norm(text)).flatMap(line =>
+    line.split(/(?<=\d\s*[a-z]*)\s+e\s+(?=[a-z])/).flatMap(part => {
+      const start = part.search(/\d/);
+      if (start < 0) return [];
+      const entity = subject(part.slice(0, start));
+      const value = subject(part.slice(start).split(condition)[0]);
+      return [{ entity, value }];
+    }));
+  const entries = claims(source).filter(entry => entry.entity);
+  if (!entries.length) return true;
+  const query = ' ' + subject(question) + ' ';
+  const asked = entries.filter(entry => query.includes(' ' + entry.entity + ' '));
+  return claims(answer).every(({ entity, value }) => {
+    const candidates = entity ? entries.filter(entry => entry.entity === entity) : asked;
+    return candidates.length > 0 && candidates.every(entry => entry.value === value) &&
+      (!asked.length || candidates.some(entry => asked.includes(entry)));
+  });
+}
+
 export function validAnswer(question: string, answer: string, evidence: string[]) {
   if (!answer.trim() || !evidence.length || !clean(answer) || /[|#<>]/.test(answer)) return false;
   const source = evidence.join('\n');
   const support = new Set(facts(source));
+  const rows = intent(question).includes('horario') && !norm(question).includes('fora')
+    ? evidence.flatMap(schedule) : [];
+  if (rows.length) {
+    // Compare the full ordered table, allowing connective words between cells and times.
+    const scheduleFacts = (s: string) => facts(s).filter(t =>
+      !common.has(t) || condition.test(t) || t === 'a').join(' ');
+    return scheduleFacts(answer) === scheduleFacts(rows.flat().join(' '));
+  }
   if (/\b(preco|custa|valor|quanto custa)\b/.test(norm(question)) &&
       !/\d|gratuit|gratis|sem custo/i.test(answer)) return false;
   const output = facts(answer);
   if (!output.some(t => !common.has(t) && support.has(t)) ||
       output.some(t => !common.has(t) && !support.has(t))) return false;
-  const canonical = (s: string) => ' ' + facts(s).join(' ') + ' ';
+  if (!validQuantities(question, answer, source)) return false;
   const reply = canonical(answer);
-  for (const line of source.split('\n')) {
-    for (const clause of line.split(/[.!?;\n]/)) {
+  const mentioned = ' ' + subject(question + ' ' + answer) + ' ';
+  for (const document of evidence) {
+    let relevant = true;
+    for (const clause of clauses(document)) {
       const index = norm(clause).search(condition);
-      if (index >= 0 && !reply.includes(canonical(clause.slice(index)))) return false;
+      const entity = subject(index < 0 ? clause : clause.slice(0, index));
+      // A standalone qualification belongs to the preceding statement.
+      if (entity) relevant = mentioned.includes(' ' + entity + ' ');
+      if (index < 0 || !relevant) continue;
+      const qualification = canonical(clause.slice(index));
+      if (!reply.includes(qualification)) return false;
+      if (entity && !/\d/.test(entity) && output.includes(entity.split(' ')[0]) &&
+          !(' ' + subject(answer) + ' ').includes(' ' + entity + ' ' + subject(qualification) + ' ')) return false;
     }
   }
-  if (intent(question).includes('horario') && !norm(question).includes('fora')) {
-    const rows = evidence.flatMap(schedule);
-    if (!rows.length) return clock.test(answer);
-    // Each day must remain paired with its own hours, including closed days.
-    const hours = (s: string) => norm(s).match(/\b\d{1,2}(?:h\d{0,2}|:\d\d)\b/g) || [];
-    if (hours(answer).join() !== hours(rows.flat().join(' ')).join()) return false;
-    let rest = reply;
-    for (const row of rows) {
-      for (const value of row) {
-        const key = canonical(value).trim();
-        const at = rest.indexOf(' ' + key + ' ');
-        if (at < 0) return false;
-        rest = rest.slice(at + key.length + 1);
-      }
-    }
-  }
+  if (intent(question).includes('horario') && !norm(question).includes('fora')) return clock.test(answer);
   return true;
 }
