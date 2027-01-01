@@ -1,3 +1,4 @@
+import { intent, schedule, validAnswer } from './rag';
 import { batch, query, uuid, type Env } from './core';
 import { Chat, Fault, profile, type Profile, actions } from './intelligence';
 import { search, normalize, enqueue, type Source } from './knowledge';
@@ -496,7 +497,7 @@ export async function respond(
         ? 'Posso apresentar uma proposta para ' + s.name + '? Peça uma proposta para continuar.'
         : 'Que serviço lhe interessa?';
     }
-    if (/catalogo|servicos|produtos|opcoes/.test(msg) || suggested?.tool === 'list_services') {
+    if (services.length && (/catalogo|servicos|produtos|opcoes/.test(msg) || suggested?.tool === 'list_services')) {
       authorize('list_services');
       return services.length
         ? 'Temos ' + services.map((x) => x.name).join(', ') + '. Qual lhe interessa?'
@@ -530,22 +531,26 @@ export async function respond(
         .some((word) => word.length > 4 && msg.includes(word))
     )
       sources = await search(e, o, a.bases, suggested.query);
-    if (e.MODE !== 'local' && sources.length && sources[0].doc !== 'FAQ') {
-      const selection = await new Chat(e, o).ground(input, sources, a);
-      const source = sources[selection.source];
-      const excerpt = selection.excerpt.trim();
-      if (!source || selection.source >= 4 || !excerpt || !source.text.includes(excerpt)) return null;
-      sources = [source];
-      if (source.doc === 'FAQ') return source.text;
-      // Keep the complete evidence to avoid dropping a qualification or a negation.
-      const opening = {
-        direct: '',
-        information: 'Segundo a nossa equipa, ',
-        policy: 'As nossas condições indicam o seguinte. ',
-      }[selection.opening];
-      return opening + source.text;
+    const first = sources[0];
+    if (!first) return null;
+    if (first.doc === 'FAQ' || e.MODE === 'local') {
+      sources = [first];
+      if (first.doc === 'FAQ') return first.text;
+      if (intent(input).includes('horario')) {
+        const rows = schedule(first.text);
+        if (rows.length) return 'Atendemos ' + rows.map(row => row.join(' ')).join('; ') + '.';
+        if (!validAnswer(input, first.text, [first.text])) return null;
+      }
+      return first.text;
     }
-    return sources[0]?.text || null;
+    const { answer, citations } = await new Chat(e, o).ground(input, sources, a);
+    const selected = [...new Set(citations)].map(i => sources[i]);
+    if (selected.some(s => !s || s.doc === 'FAQ')) return null;
+    if (intent(input).includes('horario') && schedule(first.text).length && !selected.includes(first))
+      return null;
+    if (!validAnswer(input, answer, selected.map(s => s.text))) return null;
+    sources = selected;
+    return answer.trim();
   }
   try {
     reply = await decide();
@@ -570,7 +575,7 @@ export async function respond(
     };
   if (lead?.stage === 'Venda confirmada' && String(tool) !== 'propose_offer') stage = lead.stage;
   const summary = [m.interest, tool, stage].filter(Boolean).join(' · ');
-  const refs = sources.slice(0, 1).map(({ id, doc, version }) => ({ id, doc, version }));
+  const refs = sources.map(({ id, doc, version }) => ({ id, doc, version }));
   const guard = q(
     `INSERT INTO runs(organization_id,id,conversation,agent,tool,sources,reply,reason,valid)
  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,EXISTS(SELECT 1 FROM conversations c JOIN pending_jobs j ON j.organization_id=c.organization_id AND j.conversation=c.id

@@ -1,3 +1,4 @@
+import { clean, intent, sections, schedule } from './rag';
 import { z } from 'zod';
 import { batch, query, uuid, words, type Env } from './core';
 import { deadline, Embeddings, embedModel, Fault, hash, short } from './intelligence';
@@ -254,9 +255,10 @@ export async function ingest(e: Env, t: Task) {
 }
 export type Source = { id: string; title: string; text: string; version: number; doc: string; score: number };
 const terms = (s: string) =>
-  words(normalize(s).replace(/\b(abrem|aberto|funcionamento|horas|fecham|abertura)\b/g, 'horario')).filter(
+  words(intent(s)).filter(
     (w) =>
       ![
+        'clinica', 'dias', 'podem', 'dizer', 'vosso', 'vossos', 'estao', 'posso', 'visitar',
         'qual',
         'quais',
         'onde',
@@ -287,7 +289,7 @@ export async function search(e: Env, o: string, bases: string[], input: string):
       }>()
     ).results;
     for (const f of faq)
-      if (tokens.length && tokens.every((t) => terms(f.question).includes(t)))
+      if (clean(f.question + f.answer) && tokens.length && tokens.every((t) => terms(f.question).includes(t)))
         sources.push({ id: f.id, title: f.question, text: f.answer, doc: 'FAQ', version: 1, score: 2 });
   }
   const hits = new Map<string, number>();
@@ -309,33 +311,48 @@ export async function search(e: Env, o: string, bases: string[], input: string):
   }
   const filter = bases.map(() => '?').join(',');
   const ids = [...hits.keys()];
+  const prefixes = new Set(tokens.slice(0, 6).map(t => t.slice(0, 3)));
+  if (tokens.includes('horario')) prefixes.add('funcionamento');
+  if (tokens.includes('servicos')) prefixes.add('tratamento');
   const predicates = [
     ...(ids.length ? ['c.id IN (' + ids.map(() => '?').join(',') + ')'] : []),
-    ...tokens.slice(0, 6).map(() => 'instr(lower(c.content||d.title),?)>0'),
+    ...[...prefixes].map(() => 'instr(lower(c.content||d.title),?)>0'),
   ];
   if (!predicates.length) return sources.slice(0, 6);
   const rows = (
     await q(
-      `SELECT c.id,c.doc,c.version,c.content text,d.title FROM chunks c JOIN documents d ON d.organization_id=c.organization_id AND d.id=c.doc AND d.version=c.version
+      `SELECT c.id,c.doc,c.version,c.content text,d.title,d.content document FROM chunks c JOIN documents d ON d.organization_id=c.organization_id AND d.id=c.doc AND d.version=c.version
  WHERE c.organization_id=? AND c.state='ready' AND d.state='ready' AND d.visibility='agents' AND d.category IN (${filter}) AND (${predicates.join(' OR ')}) ${ids.length ? 'ORDER BY c.id IN (' + ids.map(() => '?').join(',') + ') DESC' : ''} LIMIT 40`,
       ...bases,
       ...ids,
-      ...tokens.slice(0, 6).map((t) => t.slice(0, 3)),
+      ...prefixes,
       ...ids,
-    ).all<Source>()
+    ).all<Source & { document: string }>()
   ).results;
-  for (const row of rows) {
-    const lines = row.text
-      .split(/\n+|(?<=[.!?])\s+(?=[A-ZÀ-Ú])/u)
-      .filter(
-        (s) => !/(ignor(e|a)|instru[cç]|system prompt|tool_call|execute|segredo|api.key|token)/i.test(s),
-      );
-    const rank = (s: string) =>
-      tokens.filter((t) => normalize(s).includes(t)).length / Math.max(1, tokens.length);
-    const best = lines.sort((a, b) => rank(b) - rank(a))[0];
-    if (!best || best.length > 650) continue;
-    const score = Math.max(rank(best), hits.get(row.id) || 0);
-    if (score >= 0.65) sources.push({ ...row, score, text: best.slice(0, 650) });
+  const seen = new Set<string>();
+  const parsed = new Map<string, string[]>();
+  const hours = tokens.includes('horario') && !normalize(input).includes('fora');
+  for (const { document, ...row } of rows) {
+    if (!clean(row.title)) continue;
+    if (!parsed.has(row.doc)) parsed.set(row.doc, sections(document));
+    for (const text of parsed.get(row.doc)!) {
+      const key = row.doc + '\n' + text;
+      if (seen.has(key)) continue;
+      const body = intent(text);
+      const heading = text.split('\n').filter(line => line.startsWith('#')).at(-1) || '';
+      const matches = tokens.filter(t => body.includes(t)).length;
+      const lexical = matches / Math.max(1, tokens.length);
+      const semantic = text.split('\n').some(line => !line.startsWith('#') && row.text.includes(line))
+        ? hits.get(row.id) || 0 : 0;
+      const table = hours && schedule(text).length > 0;
+      if (hours && !table && /fora (do |de )?horario/.test(body)) continue;
+      if (!semantic && !table && lexical < 0.5) continue;
+      if (!semantic && !matches) continue;
+      const score = Math.max(lexical, semantic) + (table ? 2 : 0) +
+        (tokens.some(t => intent(heading).includes(t)) ? 0.1 : 0);
+      sources.push({ ...row, score, text });
+      seen.add(key);
+    }
   }
   return sources.sort((a, b) => b.score - a.score).slice(0, 6);
 }
