@@ -66,6 +66,14 @@ export async function evolutionWebhook(e: Env, r: Request, id: string) {
   if (raw.byteLength > 512000) return 413;
   const payload = JSON.parse(new TextDecoder().decode(raw));
   if (payload?.instance !== (c.instance ?? c.phone.slice(4))) return 403;
+  // Record an authenticated binding before dispatch. A rotated secret must not route stale events.
+  const bound = await query(e, c.organization_id)(
+    "UPDATE channels SET webhook_link='linked' WHERE organization_id=? AND id=? AND phone=? AND hook=? AND archived_at IS NULL",
+    c.id,
+    c.phone,
+    c.hook,
+  ).run();
+  if (!bound.meta.changes) return 403;
   const events = new EvolutionWhatsAppProvider(e, c.instance ?? c.phone.slice(4), '').events(payload);
   for (const m of events) {
     if (m.kind !== 'state') continue;

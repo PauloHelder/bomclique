@@ -29,7 +29,7 @@ const inboxRead=(path:string,method:string)=>method==='GET'?/^\/api\/o\/[^/]+\/(
 const name = z.string().trim().min(1).max(100),
   body = z.string().trim().min(1).max(4000);
 app.onError((err, c) => {
-  if(err instanceof Fault)return c.json({error:({quota:'Limite diário ou de conversa atingido.',busy:'Horário indisponível.',config:'Verifique a configuração da integração.',conflict:'Conflito de versão ou horário. Actualize os dados.',provider:'Fornecedor indisponível.',invalid:'Dados inválidos.',timeout:'Tempo esgotado.',permission:'Operação não autorizada.'})[err.code]},409)
+  if(err instanceof Fault)return c.json({error:({instanceMissing:'Instância Evolution inexistente (HTTP 404). Verifique o servidor e o nome da instância.',channelUsed:'Canal com histórico ou webhook vinculado ou por verificar. Verifique o webhook ou arquive o canal e crie outro.',channelBusy:'Existe uma operação em curso. Aguarde a conclusão.',credentialRequired:'Introduza novamente a chave da instância para corrigir o destino.',quota:'Limite diário ou de conversa atingido.',busy:'Horário indisponível.',config:'Verifique a configuração da integração.',conflict:'Conflito de versão ou horário. Actualize os dados.',provider:'Fornecedor indisponível.',invalid:'Dados inválidos.',timeout:'Tempo esgotado.',permission:'Operação não autorizada.'})[err.code]},err.code==='instanceMissing'?404:409)
   if (err instanceof z.ZodError || err instanceof SyntaxError) return c.json({
     error: 'Verifique os campos enviados.'
   }, 400);
@@ -138,7 +138,7 @@ app.get('/api/o/:org/:op', async c => {
     p = c.req.query();
   const cursor = z.coerce.number().int().positive().safe().parse(p.cursor || Number.MAX_SAFE_INTEGER);
   switch (op) {
-    case 'channel-list':return c.json((await q('SELECT id,name FROM channels WHERE organization_id=? ORDER BY name').all()).results);
+    case 'channel-list':return c.json((await q("SELECT id,CASE WHEN archived_at IS NULL THEN name ELSE name||' (arquivado)' END name FROM channels WHERE organization_id=? ORDER BY name").all()).results);
     case 'servers':return c.json(await listServers(c.env,o,c.get('user')));
     case 'channels':return c.json(await channels(c.env,o,c.get('user')));
     case 'dashboard':
@@ -151,11 +151,11 @@ app.get('/api/o/:org/:op', async c => {
         channel: await q("SELECT phone FROM channels WHERE organization_id=? AND id='main' AND enabled=1").first()
       });
     case 'chat':
-      return c.json(await q("SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,t.name FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND v.id=?",name.parse(p.id)).first())
+      return c.json(await q("SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,(SELECT archived_at FROM channels WHERE organization_id=v.organization_id AND id=v.channel) archivedAt,t.name FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND v.id=?",name.parse(p.id)).first())
     case 'chats':
       {
         const filter = z.enum(['ai', 'human', 'closed', '']).parse(p.mode || '');
-        return c.json((await q(`SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,t.name,v.updated*1000000+v.rowid AS cursor,
+        return c.json((await q(`SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,(SELECT archived_at FROM channels WHERE organization_id=v.organization_id AND id=v.channel) archivedAt,t.name,v.updated*1000000+v.rowid AS cursor,
  (SELECT body FROM messages WHERE organization_id=v.organization_id AND conversation=v.id ORDER BY created DESC,rowid DESC LIMIT 1) snippet
  FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND t.name LIKE ? AND (?='' OR v.mode=?) AND (?='' OR v.channel=?) AND v.updated*1000000+v.rowid<? ORDER BY v.updated DESC,v.rowid DESC LIMIT 30`, '%' + (p.search || '').slice(0, 100) + '%', filter, filter,p.channel||'',p.channel||'', cursor).all()).results);
       }

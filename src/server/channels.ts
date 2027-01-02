@@ -7,12 +7,13 @@ import { AccessDenied, EvolutionWhatsAppProvider, providerFor } from './provider
 
 export async function channels(e: Env, o: string, user = '') {
   const q = query(e, o);
-  const rows = await q(`SELECT c.id,c.name,c.provider,c.phone,c.server_id,c.instance,
+  const rows =
+    await q(`SELECT c.id,c.name,c.provider,c.phone,c.server_id,c.instance,c.archived_at,c.webhook_link,l.used,l.busy,
     (SELECT s.origin FROM evolution_servers s JOIN evolution_access a ON a.server=s.id WHERE s.id=c.server_id AND a.organization_id=c.organization_id) origin,
     c.number,c.enabled,c.send_blocked,c.state,c.checked,c.connected,
     c.last_event,c.last_delivery,c.received,c.error,c.version,coalesce(a.profile,'main') profile,
     coalesce(json_extract(p.config,'$.name'),g.name) agent
-    FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND a.id=c.id
+    FROM channels c JOIN channel_lifecycle l ON l.organization_id=c.organization_id AND l.id=c.id LEFT JOIN assignments a ON a.organization_id=c.organization_id AND a.id=c.id
     LEFT JOIN profiles p ON p.organization_id=a.organization_id AND p.id=a.profile
     LEFT JOIN agents g ON g.organization_id=c.organization_id WHERE c.organization_id=? ORDER BY c.created,c.id`).all();
   const profiles = await q(`SELECT id,name,active FROM agents WHERE organization_id=?1 UNION ALL
@@ -49,12 +50,21 @@ const config = z.object({
 });
 export async function configure(e: Env, o: string, actor: string, input: unknown) {
   const q = query(e, o);
+  if (
+    !(await q(
+      "SELECT 1 FROM memberships WHERE organization_id=? AND id=? AND role IN ('owner','admin')",
+      actor,
+    ).first())
+  )
+    throw new Fault('permission');
   const { action, id, version } = z
     .object({
       action: z.enum([
         'add',
         'edit',
         'disable',
+        'archive',
+        'delete',
         'enable',
         'check',
         'inspect',
@@ -71,13 +81,50 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
   const audit = q(
     'INSERT INTO audit_logs(organization_id,id,action,actor) VALUES(?,?,?,?)',
     uuid(),
-    'channel:' + action,
+    'channel:' + action + (id ? ':' + id : ''),
     actor,
   );
   const old = id
-    ? await q('SELECT * FROM channels WHERE organization_id=? AND id=?', id).first<Channel>()
+    ? await q(
+        'SELECT c.*,l.used,l.busy FROM channels c JOIN channel_lifecycle l USING(organization_id,id) WHERE c.organization_id=? AND c.id=?',
+        id,
+      ).first<Channel & { used: number; busy: number; archived_at: number | null; webhook_link: string }>()
     : null;
   if (action !== 'add' && (!old || old.version !== version)) throw new Fault('conflict');
+  if (old?.archived_at || (old?.id === 'main' && !['check', 'unblock', 'simulate'].includes(action)))
+    throw new Fault('permission');
+  if (old?.busy) throw new Fault('channelBusy');
+  const assertChanged = () =>
+    q('INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)', uuid());
+  if (old && (action === 'archive' || action === 'delete')) {
+    if (!z.object({ confirm: z.literal(true) }).safeParse(input).success) throw new Fault('permission');
+    if (action === 'delete' && (old.used || old.webhook_link !== 'none')) throw new Fault('channelUsed');
+    const ops =
+      action === 'archive'
+        ? [
+            q(
+              'UPDATE channels SET enabled=0,archived_at=unixepoch(),version=version+1 WHERE organization_id=? AND id=? AND version=? AND operation_until<=unixepoch()',
+              id,
+              version,
+            ),
+          ]
+        : [
+            q('DELETE FROM assignments WHERE organization_id=? AND id=?', id),
+            q(
+              "DELETE FROM channels WHERE organization_id=? AND id=? AND version=? AND operation_until<=unixepoch() AND EXISTS(SELECT 1 FROM memberships WHERE organization_id=? AND id=? AND role IN ('admin','owner'))",
+              id,
+              version,
+              o,
+              actor,
+            ),
+          ];
+    try {
+      await batch(e, [...ops, assertChanged(), audit]);
+    } catch {
+      throw new Fault('conflict');
+    }
+    return {};
+  }
   if (action === 'add' || action === 'edit') {
     const p = config.parse(input);
     if (action === 'add' && id) throw new Fault('invalid');
@@ -86,9 +133,8 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       .parse(input);
     const provider = old?.provider ?? route.provider;
     const requested = z.object({ server: z.string().min(1).optional() }).parse(input).server;
-    if (requested && (provider !== 'evolution' || (old && old.server_id !== requested)))
-      throw new Fault('invalid');
-    const server = old?.server_id ?? requested ?? null;
+    if (requested && provider !== 'evolution') throw new Fault('invalid');
+    const server = requested ?? old?.server_id ?? null;
     const instance =
       provider === 'evolution'
         ? z
@@ -98,7 +144,11 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
             .parse(route.external)
         : null;
     let origin = old?.origin ?? null;
-    if (!old && provider === 'evolution') {
+    const moving =
+      !!old && provider === 'evolution' && (instance !== old.instance || server !== old.server_id);
+    if (moving && old && (old.used || old.webhook_link !== 'none')) throw new Fault('channelUsed');
+    if (moving && !p.key) throw new Fault('credentialRequired');
+    if ((!old || moving) && provider === 'evolution') {
       if (!server) throw new Fault('permission');
       const approved = await q(
         `SELECT s.origin FROM evolution_servers s JOIN evolution_access a ON a.server=s.id
@@ -109,7 +159,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       origin = approved.origin;
     }
     const phone =
-      old?.phone ??
+      (moving ? null : old?.phone) ??
       (instance
         ? 'evo:' + (server ? server + ':' : '') + instance
         : provider === 'fake'
@@ -117,18 +167,29 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
           : z.string().regex(/^\d+$/).parse(route.external));
     const main = phone === e.TEST_PHONE_ID && o === e.TEST_ORG && provider === 'meta';
     const channel = old?.id ?? (main ? 'main' : uuid());
-    if (old && (old.instance ?? old.phone) !== route.external) throw new Fault('invalid');
-    if (old && route.provider !== old.provider && !(e.MODE === 'local' && old.id === 'main'))
-      throw new Fault('invalid');
+    if (old && !moving && (old.instance ?? old.phone) !== route.external) throw new Fault('invalid');
+    if (old && route.provider !== old.provider) throw new Fault('invalid');
     if (
       !(await authorized(
         e,
-        old ?? { id: channel, phone, provider, organization_id: o, origin, server_id: server },
+        (moving ? null : old) ?? {
+          id: channel,
+          phone,
+          provider,
+          organization_id: o,
+          origin,
+          server_id: server,
+        },
       ))
     )
       throw new Fault('permission');
     if (p.profile !== 'main' && !(await agent(e, o, channel, p.profile)).a.active) throw new Fault('invalid');
-    if (!old && (await q('SELECT 1 FROM channels WHERE organization_id=? AND phone=?', phone).first()))
+    if (
+      (!old || moving) &&
+      (await e.DB.prepare('SELECT 1 FROM channels WHERE phone=? OR (server_id=? AND instance=?)')
+        .bind(phone, server, instance)
+        .first())
+    )
       throw new Fault('conflict');
     const credential =
       channel === 'main' || provider === 'fake'
@@ -140,41 +201,61 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
     if (main && !e.META_TOKEN) throw new Fault('config');
     const hook =
       provider === 'evolution'
-        ? (old?.hook ?? (await vault(e, o, 'hook:' + channel, uuid() + uuid())))
+        ? ((moving ? null : old?.hook) ?? (await vault(e, o, 'hook:' + channel, uuid() + uuid())))
         : null;
-    await batch(e, [
-      old
-        ? q(
-            "UPDATE channels SET name=?2,number=?3,state=CASE WHEN credential IS NOT ?4 THEN 'unchecked' ELSE state END,credential=?4,version=version+1 WHERE organization_id=?1 AND id=?5 AND version=?6",
-            p.name,
-            p.number,
-            credential ?? null,
-            channel,
-            version,
-          )
-        : q(
-            'INSERT INTO channels(organization_id,id,name,number,provider,phone,origin,credential,hook,server_id,instance) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-            channel,
-            p.name,
-            p.number,
-            provider,
-            phone,
-            origin,
-            credential ?? null,
-            hook,
-            server,
-            instance,
-          ),
-      q('INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)', uuid()),
-      p.profile === 'main'
-        ? q('DELETE FROM assignments WHERE organization_id=? AND id=?', channel)
-        : q(
-            'INSERT INTO assignments(organization_id,id,profile) VALUES(?,?,?) ON CONFLICT(organization_id,id) DO UPDATE SET profile=excluded.profile',
-            channel,
-            p.profile,
-          ),
-      audit,
-    ]);
+    try {
+      await batch(e, [
+        moving
+          ? q(
+              `UPDATE channels SET name=?2,number=?3,credential=?4,hook=?5,server_id=?6,origin=?7,phone=?8,instance=?9,
+        state='unchecked',checked=NULL,connected=NULL,last_event=NULL,error=CASE WHEN send_blocked=1 THEN error ELSE NULL END,
+        version=version+1 WHERE organization_id=?1 AND id=?10 AND version=?11`,
+              p.name,
+              p.number,
+              credential,
+              hook,
+              server,
+              origin,
+              phone,
+              instance,
+              channel,
+              version,
+            )
+          : old
+            ? q(
+                "UPDATE channels SET name=?2,number=?3,state=CASE WHEN credential IS NOT ?4 THEN 'unchecked' ELSE state END,credential=?4,version=version+1 WHERE organization_id=?1 AND id=?5 AND version=?6 AND operation_until<=unixepoch()",
+                p.name,
+                p.number,
+                credential ?? null,
+                channel,
+                version,
+              )
+            : q(
+                'INSERT INTO channels(organization_id,id,name,number,provider,phone,origin,credential,hook,server_id,instance) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                channel,
+                p.name,
+                p.number,
+                provider,
+                phone,
+                origin,
+                credential ?? null,
+                hook,
+                server,
+                instance,
+              ),
+        assertChanged(),
+        p.profile === 'main'
+          ? q('DELETE FROM assignments WHERE organization_id=? AND id=?', channel)
+          : q(
+              'INSERT INTO assignments(organization_id,id,profile) VALUES(?,?,?) ON CONFLICT(organization_id,id) DO UPDATE SET profile=excluded.profile',
+              channel,
+              p.profile,
+            ),
+        audit,
+      ]);
+    } catch {
+      throw new Fault('conflict');
+    }
     return { id: channel };
   }
   if (!old) throw new Fault('conflict');
@@ -205,7 +286,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       throw new Fault('permission');
     const res = await batch(e, [
       q(
-        "UPDATE channels SET enabled=?2,state='unchecked',error=CASE WHEN send_blocked=1 THEN error ELSE NULL END,version=version+1 WHERE organization_id=?1 AND id=?3 AND version=?4",
+        "UPDATE channels SET enabled=?2,state='unchecked',error=CASE WHEN send_blocked=1 THEN error ELSE NULL END,version=version+1 WHERE organization_id=?1 AND id=?3 AND version=?4 AND operation_until<=unixepoch()",
         Number(action === 'enable'),
         id,
         version,
@@ -233,8 +314,19 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
     return {};
   }
   const api = await providerFor(e, old);
-  await audit.run();
+  const operation = uuid();
+  const started = await q(
+    `UPDATE channels SET operation_id=?2,operation_until=unixepoch()+120,
+    webhook_link=CASE WHEN ?3='subscribe' AND provider='evolution' AND webhook_link='none' THEN 'unknown' ELSE webhook_link END
+    WHERE organization_id=?1 AND id=?4 AND version=?5 AND archived_at IS NULL AND operation_until<=unixepoch()`,
+    operation,
+    action,
+    id,
+    version,
+  ).run();
+  if (!started.meta.changes) throw new Fault('channelBusy');
   try {
+    await audit.run();
     if (action === 'check') {
       const state = await api.connection();
       await q(
@@ -245,11 +337,30 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       ).run();
       return { state };
     }
-    if (!(api instanceof EvolutionWhatsAppProvider) || !old.enabled) throw new Fault('permission');
-    if (action === 'inspect') return { webhook: await api.webhookState(old.id) };
-    if (action === 'subscribe' && old.hook)
-      return { webhook: await api.subscribe(old.id, await vault(e, o, 'hook:' + old.id, old.hook, true)) };
-    else if (action === 'create') await api.create();
+    if (!(api instanceof EvolutionWhatsAppProvider) || (!old.enabled && action !== 'inspect'))
+      throw new Fault('invalid');
+    if (action === 'inspect' || action === 'subscribe') {
+      if (!old.hook) throw new Fault('config');
+      const webhook =
+        action === 'inspect'
+          ? await api.webhookState(old.id)
+          : await api.subscribe(old.id, await vault(e, o, 'hook:' + old.id, old.hook, true));
+      const link =
+        webhook === 'bomclique'
+          ? 'linked'
+          : webhook === 'free'
+            ? 'none'
+            : webhook === 'occupied'
+              ? 'linked'
+              : 'unknown';
+      await q(
+        'UPDATE channels SET webhook_link=?2 WHERE organization_id=?1 AND id=?3 AND operation_id=?4',
+        link,
+        id,
+        operation,
+      ).run();
+      return { webhook };
+    } else if (action === 'create') await api.create();
     else if (action === 'connect') {
       if ((await api.connection()) === 'open') throw new Fault('conflict');
       const qr = await api.connect();
@@ -259,6 +370,17 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
     return {};
   } catch (err) {
     if (err instanceof Fault && err.code === 'conflict') throw err;
+    if (err instanceof Fault && err.code === 'instanceMissing') {
+      await q(
+        `UPDATE channels SET checked=unixepoch(),state='error',error=CASE WHEN send_blocked=1 THEN error ELSE 'instanceMissing' END,
+        webhook_link=CASE WHEN ?2='check' AND webhook_link='unknown' THEN 'none' ELSE webhook_link END
+        WHERE organization_id=?1 AND id=?3 AND operation_id=?4`,
+        action,
+        id,
+        operation,
+      ).run();
+      throw err;
+    }
     const auth = err instanceof Fault && err.code === 'permission';
     await q(
       "UPDATE channels SET checked=unixepoch(),state='error',error=CASE WHEN send_blocked=1 THEN error ELSE ?2 END,send_blocked=CASE WHEN ?3 THEN 1 ELSE send_blocked END WHERE organization_id=?1 AND id=?4 AND version=?5 AND enabled=1",
@@ -268,5 +390,11 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       version,
     ).run();
     throw new Fault(auth ? 'permission' : 'provider');
+  } finally {
+    await q(
+      'UPDATE channels SET operation_id=NULL,operation_until=0 WHERE organization_id=? AND id=? AND operation_id=?',
+      id,
+      operation,
+    ).run();
   }
 }

@@ -107,7 +107,7 @@ export async function receive(e: Env, phone: string, external: string, from: str
  preference=CASE WHEN mode='closed' THEN 'ai' ELSE preference END,
  mode=CASE WHEN excluded.mode='human' THEN 'human' WHEN mode='closed' THEN 'ai' ELSE mode END,
  version=version+CASE WHEN excluded.mode='human' OR mode='closed' THEN 1 ELSE 0 END`, uuid(), c, time, body ? 'ai' : 'human', body?null:'media',o, from), q(`INSERT INTO messages(organization_id,id,conversation,external,body,author,status) VALUES(?,?,(${conv}),?,?,'contact','received')`, id, o, c, from, external, body || 'Conteúdo não suportado • Atendimento humano necessário'), q(`INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'ai' FROM conversations WHERE organization_id=? AND id=(${conv}) AND mode='ai' AND transport IS NULL
- AND EXISTS(SELECT 1 FROM channels ch WHERE ch.organization_id=conversations.organization_id AND ch.id=conversations.channel AND ch.enabled=1 AND ch.send_blocked=0)`, id, o, o, c, from), q("UPDATE channels SET received=unixepoch(),last_event=unixepoch() WHERE organization_id=? AND id=? AND enabled=1",c), q("INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)",uuid())]).then(async r => {
+ AND EXISTS(SELECT 1 FROM channels ch WHERE ch.organization_id=conversations.organization_id AND ch.id=conversations.channel AND ch.enabled=1 AND ch.send_blocked=0)`, id, o, o, c, from), q("UPDATE channels SET received=unixepoch(),last_event=unixepoch() WHERE organization_id=? AND id=? AND enabled=1 AND phone=?",c,phone), q("INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)",uuid())]).then(async r => {
       await notifyInbox(e,o,undefined,id);
       if (r[5].meta.changes) await publish(e, o, id);
     });
@@ -141,7 +141,7 @@ export async function delivery(e: Env, phone: string, id: string, status: string
 }
 export async function takeover(e: Env, o: string, id: string, mode: string, user: string) {
   const q = query(e, o);
-  const result=await batch(e, [q("UPDATE conversations SET mode=?2,preference=?2,owner=?3,handoff=NULL,version=version+1,updated=unixepoch() WHERE organization_id=?1 AND id=?4 AND (?2!='ai' OR transport IS NULL)", mode, mode === 'human' ? user : null, id), q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? WHERE changes()=1", uuid(), mode + ':' + id, user)]);
+  const result=await batch(e, [q("UPDATE conversations SET mode=?2,preference=?2,owner=?3,handoff=NULL,version=version+1,updated=unixepoch() WHERE organization_id=?1 AND id=?4 AND (?2!='ai' OR transport IS NULL) AND EXISTS(SELECT 1 FROM channels c WHERE c.organization_id=conversations.organization_id AND c.id=conversations.channel AND c.archived_at IS NULL)", mode, mode === 'human' ? user : null, id), q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? WHERE changes()=1", uuid(), mode + ':' + id, user)]);
   if(result[0].meta.changes)await notifyInbox(e,o,id)
   return result
 }
