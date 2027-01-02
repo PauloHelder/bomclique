@@ -51,7 +51,7 @@ export async function resolvePublic(origin: string) {
     [1, 28].map(async (type) => {
       const res = await fetch('https://cloudflare-dns.com/dns-query?name=' + host + '&type=' + type, {
         headers: { Accept: 'application/dns-json' },
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(5000),
         cache: 'no-store',
       });

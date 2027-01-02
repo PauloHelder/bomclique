@@ -1392,6 +1392,31 @@ function mockServers() {
   return { dns, calls };
 }
 const registry = (data: object) => manageServer(e, 'demo0', 'u', data);
+test('DNS • rejeita 302 mesmo com uma resposta DNS válida no corpo', async () => {
+  const fetchDns = vi.fn(async (url: string, init: RequestInit) => {
+    const type = Number(new URL(url).searchParams.get('type'));
+    const data = type === 1 ? '93.184.216.34' : '2606:4700:4700::1111';
+    return Response.json(
+      { Status: 0, Answer: [{ type, data }] },
+      {
+        status: type === 1 ? 302 : 200,
+        headers: { Location: 'https://redirect.example/dns-query' },
+      },
+    );
+  });
+  vi.stubGlobal('fetch', fetchDns);
+  try {
+    await expect(resolvePublic('https://alpha.example.com')).rejects.toMatchObject({ code: 'provider' });
+    expect(fetchDns).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetchDns.mock.calls) {
+      expect(new URL(url).origin).toBe('https://cloudflare-dns.com');
+      expect(init.redirect).toBe('manual');
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 const register = (name: string) =>
   registry({ action: 'add', name, origin: 'https://' + name + '.example.com', grants: ['demo0'] });
 const evoConfig = (server: string, key: string) => ({
