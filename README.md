@@ -2,7 +2,7 @@
 
 CRM de atendimento WhatsApp em português. A Sprint 01 tem implementação e testes locais parciais. Consulte [a matriz de aceitação](docs/SPRINT_01_ACCEPTANCE.md) antes de usar staging.
 
-[Sprint 03 · Gestão de canais WhatsApp e configuração da Evolution](docs/SPRINT_03.md)
+[Sprint 03.1 · Canais WhatsApp e servidores Evolution](docs/SPRINT_03.md)
 
 ## Desenvolvimento local
 

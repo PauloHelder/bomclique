@@ -56,7 +56,7 @@ export async function evolutionWebhook(e: Env, r: Request, id: string) {
   const c = await e.DB.prepare("SELECT * FROM channels WHERE id=? AND provider='evolution'")
     .bind(id)
     .first<Channel>();
-  if (!c?.hook || !authorized(e, c)) return 403;
+  if (!c?.hook || !(await authorized(e, c))) return 403;
   const expected = await vault(e, c.organization_id, 'hook:' + c.id, c.hook, true);
   const enc = new TextEncoder(),
     a = enc.encode(expected),
@@ -65,8 +65,8 @@ export async function evolutionWebhook(e: Env, r: Request, id: string) {
   const raw = await r.arrayBuffer();
   if (raw.byteLength > 512000) return 413;
   const payload = JSON.parse(new TextDecoder().decode(raw));
-  if (payload?.instance !== c.phone.slice(4)) return 403;
-  const events = new EvolutionWhatsAppProvider(e, c.phone.slice(4), '').events(payload);
+  if (payload?.instance !== (c.instance ?? c.phone.slice(4))) return 403;
+  const events = new EvolutionWhatsAppProvider(e, c.instance ?? c.phone.slice(4), '').events(payload);
   for (const m of events) {
     if (m.kind !== 'state') continue;
     await query(e, c.organization_id)(

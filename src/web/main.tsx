@@ -1,3 +1,4 @@
+import {Servers} from './servers'
 import {useFeed} from './live'
 import {Studio} from './studio'
 import {Library, ShoppingBag, Columns3,CalendarDays,Plug,Activity} from 'lucide-react'
@@ -10,7 +11,7 @@ import { LayoutDashboard, MessagesSquare, Radio, Bot, Users, PanelLeft, LogOut, 
 import { Brand, Theme, Button, Input, Skeleton, api, type Context, type Org } from './ui';
 import { Inbox } from './inbox';
 import './style.css';
-const nav = [['Visão geral', LayoutDashboard], ['Omnichat', MessagesSquare], ['WhatsApp', Radio], ['Agentes IA', Bot], ['Equipa', Users], ['Conhecimento',Library], ['Catálogo',ShoppingBag], ['Pipeline e vendas',Columns3], ['Agendamentos',CalendarDays], ['Integrações',Plug], ['Consumo',Activity]] as const;
+const nav = [['Visão geral', LayoutDashboard], ['Omnichat', MessagesSquare], ['WhatsApp', Radio], ['Agentes IA', Bot], ['Equipa', Users], ['Conhecimento',Library], ['Catálogo',ShoppingBag], ['Pipeline e vendas',Columns3], ['Agendamentos',CalendarDays], ['Configurações',Plug], ['Consumo',Activity]] as const;
 function App() {
   const [local, setLocal] = useState(false),
     [ready, setReady] = useState(false),
@@ -113,6 +114,7 @@ function App() {
  <Button title="Actualizar" onClick={() => refresh(revision + 1)}><RefreshCw /></Button><Theme />{logout}</header>
  {page === 1 ? <Inbox {...ctx} revision={revision} /> : <div className="content" key={page + '-' + revision}>
  {page>1&&<h1 className="mb-4">{nav[page][0]}</h1>}
+ {page===9&&<><h2 className="mb-4">Integrações</h2><Servers base={'o/'+org.id+'/'}/></>}
  {(page===3||page>=5)&&<Studio {...ctx} section={['','','','profiles','','documents','services','pipeline','agenda','integrations','diagnostics'][page]}/>}
  {page>=5?null:page === 0 ? <Dashboard {...ctx} go={go} /> : page === 4 ? <Team org={org} notify={message=>{fail(false);show(message)}} /> : <Settings {...ctx} agentPage={page === 3} />}
  </div>}</div></div>}

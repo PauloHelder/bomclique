@@ -71,7 +71,7 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
     if (
       !data?.enabled ||
       data.send_blocked ||
-      !authorized(e, data) ||
+      !(await authorized(e, data)) ||
       (data.provider === 'evolution' && data.state !== 'open')
     ) {
       await finish('cancelled', 'version/window/channel').run();

@@ -1,13 +1,15 @@
+import { platformAdmin } from './servers';
 import { z } from 'zod';
 import { authorized, batch, query, receive, uuid, type Channel, type Env } from './core';
 import { agent } from './engine';
 import { Fault, vault } from './intelligence';
-import { AccessDenied, EvolutionWhatsAppProvider, evolutionOrigin, providerFor } from './providers';
+import { AccessDenied, EvolutionWhatsAppProvider, providerFor } from './providers';
 
-export async function channels(e: Env, o: string) {
+export async function channels(e: Env, o: string, user = '') {
   const q = query(e, o);
-  const rows =
-    await q(`SELECT c.id,c.name,c.provider,c.phone,c.number,c.enabled,c.send_blocked,c.state,c.checked,c.connected,
+  const rows = await q(`SELECT c.id,c.name,c.provider,c.phone,c.server_id,c.instance,
+    (SELECT s.origin FROM evolution_servers s JOIN evolution_access a ON a.server=s.id WHERE s.id=c.server_id AND a.organization_id=c.organization_id) origin,
+    c.number,c.enabled,c.send_blocked,c.state,c.checked,c.connected,
     c.last_event,c.last_delivery,c.received,c.error,c.version,coalesce(a.profile,'main') profile,
     coalesce(json_extract(p.config,'$.name'),g.name) agent
     FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND a.id=c.id
@@ -20,8 +22,16 @@ export async function channels(e: Env, o: string) {
       e.MODE === 'local' && row.id === 'main' ? { ...row, provider: 'fake' } : row,
     ),
     profiles: profiles.results,
-    origin: e.EVOLUTION_URL ? evolutionOrigin(e) : undefined,
-    canCreate: !!e.EVOLUTION_CREATE_KEY,
+    servers: (
+      await q(`SELECT s.id,s.name,s.origin FROM evolution_servers s JOIN evolution_access a ON a.server=s.id
+      WHERE a.organization_id=? AND s.status='approved' ORDER BY s.name`).all()
+    ).results,
+    platformAdmin: platformAdmin(e, user),
+    createServers: e.EVOLUTION_CREATE_KEY
+      ? rows.results
+          .filter((r) => r.provider === 'evolution' && r.origin === e.EVOLUTION_URL)
+          .map((r) => r.id)
+      : [],
   };
 }
 
@@ -75,26 +85,47 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       .object({ provider: z.enum(['meta', 'evolution', 'fake']), external: z.string().min(1).max(100) })
       .parse(input);
     const provider = old?.provider ?? route.provider;
-    const phone =
-      old?.phone ??
-      (provider === 'evolution'
-        ? 'evo:' +
-          z
+    const requested = z.object({ server: z.string().min(1).optional() }).parse(input).server;
+    if (requested && (provider !== 'evolution' || (old && old.server_id !== requested)))
+      throw new Fault('invalid');
+    const server = old?.server_id ?? requested ?? null;
+    const instance =
+      provider === 'evolution'
+        ? z
             .string()
             .max(80)
             .regex(/^[\w-]+$/)
             .parse(route.external)
+        : null;
+    let origin = old?.origin ?? null;
+    if (!old && provider === 'evolution') {
+      if (!server) throw new Fault('permission');
+      const approved = await q(
+        `SELECT s.origin FROM evolution_servers s JOIN evolution_access a ON a.server=s.id
+          WHERE a.organization_id=? AND s.id=? AND s.status='approved'`,
+        server,
+      ).first<{ origin: string }>();
+      if (!approved) throw new Fault('permission');
+      origin = approved.origin;
+    }
+    const phone =
+      old?.phone ??
+      (instance
+        ? 'evo:' + (server ? server + ':' : '') + instance
         : provider === 'fake'
           ? 'fake-' + uuid()
           : z.string().regex(/^\d+$/).parse(route.external));
     const main = phone === e.TEST_PHONE_ID && o === e.TEST_ORG && provider === 'meta';
     const channel = old?.id ?? (main ? 'main' : uuid());
-    const origin = provider === 'evolution' ? evolutionOrigin(e) : null;
-    if (old && old.phone !== (provider === 'evolution' ? 'evo:' : '') + route.external)
-      throw new Fault('invalid');
+    if (old && (old.instance ?? old.phone) !== route.external) throw new Fault('invalid');
     if (old && route.provider !== old.provider && !(e.MODE === 'local' && old.id === 'main'))
       throw new Fault('invalid');
-    if (!authorized(e, old ?? { id: channel, phone, provider, organization_id: o, origin }))
+    if (
+      !(await authorized(
+        e,
+        old ?? { id: channel, phone, provider, organization_id: o, origin, server_id: server },
+      ))
+    )
       throw new Fault('permission');
     if (p.profile !== 'main' && !(await agent(e, o, channel, p.profile)).a.active) throw new Fault('invalid');
     if (!old && (await q('SELECT 1 FROM channels WHERE organization_id=? AND phone=?', phone).first()))
@@ -122,7 +153,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
             version,
           )
         : q(
-            'INSERT INTO channels(organization_id,id,name,number,provider,phone,origin,credential,hook) VALUES(?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO channels(organization_id,id,name,number,provider,phone,origin,credential,hook,server_id,instance) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
             channel,
             p.name,
             p.number,
@@ -131,6 +162,8 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
             origin,
             credential ?? null,
             hook,
+            server,
+            instance,
           ),
       q('INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)', uuid()),
       p.profile === 'main'
@@ -149,7 +182,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
     if (
       !old.enabled ||
       !old.send_blocked ||
-      !authorized(e, old) ||
+      !(await authorized(e, old)) ||
       !z.object({ confirm: z.literal(true) }).safeParse(input).success
     )
       throw new Fault('permission');
@@ -167,7 +200,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
   if (action === 'disable' || action === 'enable') {
     if (
       action === 'enable' &&
-      (!authorized(e, old) || !z.object({ confirm: z.literal(true) }).safeParse(input).success)
+      (!(await authorized(e, old)) || !z.object({ confirm: z.literal(true) }).safeParse(input).success)
     )
       throw new Fault('permission');
     const res = await batch(e, [
