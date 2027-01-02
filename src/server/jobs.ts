@@ -84,9 +84,12 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
       return;
     }
     let text: string | null = data.body;
+    let handoff = '';
     if (kind === 'ai') {
       try {
-        text = (await respond(e, o, data.body, { id, conversation: v, version, lease })).reply;
+        const decision = await respond(e, o, data.body, { id, conversation: v, version, lease });
+        text = decision.reply;
+        handoff = decision.handoff || '';
       } catch {
         const live = await q(
           "SELECT 1 FROM conversations WHERE organization_id=? AND id=? AND version=? AND mode='ai'",
@@ -131,7 +134,7 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
  AND (kind='human' OR EXISTS(SELECT 1 FROM runs r WHERE r.organization_id=? AND r.id=? AND r.reply IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM json_each(r.sources) src WHERE
  CASE WHEN json_extract(src.value,'$.doc')='FAQ' THEN NOT EXISTS(
- SELECT 1 FROM knowledge_items f WHERE f.organization_id=r.organization_id AND f.id=json_extract(src.value,'$.id') AND f.answer=r.reply)
+ SELECT 1 FROM knowledge_items f WHERE f.organization_id=r.organization_id AND f.id=json_extract(src.value,'$.id') AND (coalesce(json_extract(src.value,'$.prefix'),'')||f.answer||coalesce(json_extract(src.value,'$.suffix'),''))=r.reply)
  ELSE NOT EXISTS(SELECT 1 FROM documents d WHERE d.organization_id=r.organization_id AND d.id=json_extract(src.value,'$.doc')
  AND d.version=json_extract(src.value,'$.version') AND d.visibility='agents' AND d.state='ready') END)))`,
         id,
@@ -151,6 +154,23 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
         lease,
         id,
       ),
+      // Transfer at the same boundary as the notice. The version fence cancels
+      // later AI jobs even if the provider times out while sending the notice.
+      ...(handoff
+        ? [
+            q(
+              "UPDATE conversations SET mode='human',handoff=?2,version=version+1 WHERE organization_id=?1 AND id=?3 AND version=?4 AND changes()=1",
+              handoff,
+              v,
+              version,
+            ),
+            q(
+              "UPDATE pending_jobs SET version=version+1 WHERE organization_id=? AND id=? AND lease=? AND state='sending' AND changes()=1",
+              id,
+              lease,
+            ),
+          ]
+        : []),
     ]);
     if (!locked[0].meta.changes) {
       await finish('cancelled', 'paused').run();
@@ -169,7 +189,7 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
       ? 'accepted'
       : failure.category === 'unknown'
         ? 'unknown'
-        : failure.category === 'transient' && tries < 3
+        : failure.category === 'transient' && tries < 3 && !handoff
           ? 'retry'
           : 'failed';
     const result = [
@@ -218,7 +238,7 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
           state,
           JSON.stringify(failure),
           v,
-          version,
+          handoff ? version + 1 : version,
         ),
       );
     result.push(

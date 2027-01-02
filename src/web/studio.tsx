@@ -8,6 +8,7 @@ type Profile = Row & {
   role: string;
   instructions: string;
   tone: string;
+  personality: string;
   objectives: string;
   tools: string[];
   bases: string[];
@@ -209,7 +210,12 @@ export function Studio({ org, run, local, section }: Context & { section: string
               <strong>{input}</strong>
               <p>{r.reply}</p>
               <small>
-                {tools[r.tool as keyof typeof tools]} {r.reason}
+                {r.tool === 'social'
+                  ? 'Conversa'
+                  : r.tool === 'clarify'
+                    ? 'Esclarecimento'
+                    : tools[r.tool as keyof typeof tools]}{' '}
+                {r.reason}
               </small>
               {r.sources.map((s, index) => (
                 <details key={s.id + index}>
@@ -221,29 +227,33 @@ export function Studio({ org, run, local, section }: Context & { section: string
             </div>
           ))}
         </div>
-        <form
-          className="flex gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const f = event.currentTarget,
-              input = String(new FormData(f).get('input'));
-            const last = history.at(-1)?.result;
-            run(async () => {
-              const result = await api<Result>(base, {
-                op: search ? 'search' : 'preview',
-                profile,
-                input,
-                memory: last?.memory,
-                turns: last?.turns,
+        {!search && history.at(-1)?.result.tool === 'handoff_to_human' ? (
+          <p>Conversa transferida. Limpe a conversa para iniciar outra simulação.</p>
+        ) : (
+          <form
+            className="flex gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const f = event.currentTarget,
+                input = String(new FormData(f).get('input'));
+              const last = history.at(-1)?.result;
+              run(async () => {
+                const result = await api<Result>(base, {
+                  op: search ? 'search' : 'preview',
+                  profile,
+                  input,
+                  memory: last?.memory,
+                  turns: last?.turns,
+                });
+                add([...history, { input, result }].slice(-20));
+                f.reset();
               });
-              add([...history, { input, result }]);
-              f.reset();
-            });
-          }}
-        >
-          <Input name="input" required aria-label="Pergunta" placeholder="Escreva uma pergunta" />
-          <Button className="primary">{search ? 'Pesquisar' : 'Enviar'}</Button>
-        </form>
+            }}
+          >
+            <Input name="input" required aria-label="Pergunta" placeholder="Escreva uma pergunta" />
+            <Button className="primary">{search ? 'Pesquisar' : 'Enviar'}</Button>
+          </form>
+        )}
         {!!history.length && <Button onClick={() => add([])}>Limpar conversa</Button>}
       </Card>
     );
@@ -279,6 +289,7 @@ export function Studio({ org, run, local, section }: Context & { section: string
           Instruções
           <Textarea name="instructions" defaultValue={a?.instructions} />
         </label>
+        {field('personality', 'Personalidade', a?.personality, 'text', false)}
         {field('tone', 'Tom em português', a?.tone || 'cordial')}
         {field('hours', 'Horas em Luanda (00-24)', a?.hours || '00-24')}
         {field('max', 'Máximo de interacções', a?.max || 15, 'number')}

@@ -77,6 +77,7 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     });
     await a(path + 'agent', {
       name: 'Lia',
+      personality: 'Formal',
       active: true,
       instructions: '',
     });
@@ -138,11 +139,17 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     const agent = await a<{ id: string }>(studio, {
       op: 'profile',
       name: 'Lia',
+      personality: 'Formal',
       active: true,
       role: 'Vendedor',
       tools: ['propose_offer', 'create_confirmed_order', 'check_availability', 'create_appointment'],
     });
     await a(studio, { op: 'assign', channel: 'main', id: agent.id });
+    expect(await a(studio, { op: 'preview', profile: agent.id, input: 'Saudações' })).toMatchObject({
+      tool: 'social',
+      reply: expect.stringContaining('Saudações! Sou Lia, assistente virtual da empresa'),
+      sources: [],
+    });
     await a(studio, {
       op: 'resource',
       name: 'Ana',
