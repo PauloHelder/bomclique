@@ -224,13 +224,14 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
     result.push(
       q(
         `UPDATE channels SET last_delivery=coalesce((SELECT status FROM receipts WHERE organization_id=?1 AND channel=?4 AND external=?6),?2),
-      error=CASE WHEN ?3=131030 AND enabled=1 AND send_blocked=0 THEN '131030' ELSE error END
+      error=CASE WHEN provider='evolution' AND ?7=404 AND send_blocked=0 THEN 'instanceMissing' WHEN ?3=131030 AND enabled=1 AND send_blocked=0 THEN '131030' ELSE error END
       WHERE organization_id=?1 AND id=?4 AND version=?5`,
         state,
         failure?.metaCode ?? null,
         data.id,
         data.version,
         external,
+        failure?.httpStatus ?? null,
       ),
     );
     if (external) result.push(applyReceipt(e, o, data.id, external));

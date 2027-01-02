@@ -7,6 +7,7 @@ import { Info, CheckCheck, Check, ArrowLeft, X, Search, MessagesSquare } from 'l
 import { Button, Avatar, api, modes, type Context, type Mode } from './ui';
 type Chat = {
   channelName: string;
+  archivedAt: number | null;
   sendBlocked: number;
   name: string;
   id: string;
@@ -474,7 +475,8 @@ export function Inbox({
             <div className="min-w-0 flex-1">
               <b className="block truncate">{chat.name}</b>
               <small>
-                {chat.channelName} · {modes[chat.mode]}
+                {chat.channelName}
+                {chat.archivedAt ? ' (arquivado)' : ''} · {modes[chat.mode]}
               </small>
             </div>
             <Button
@@ -493,13 +495,17 @@ export function Inbox({
             </Button>
           </header>
           <div className="actions">
-            {chat.mode === 'human' && (
-              <Button onClick={() => transition('human')}>Assumir atendimento</Button>
+            {!chat.archivedAt && (
+              <>
+                {chat.mode === 'human' && (
+                  <Button onClick={() => transition('human')}>Assumir atendimento</Button>
+                )}
+                {!chat.transport && chat.mode !== 'ai' && (
+                  <Button onClick={() => transition('ai')}>Devolver à IA</Button>
+                )}
+                {chat.mode !== 'closed' && <Button onClick={() => transition('closed')}>Encerrar</Button>}
+              </>
             )}
-            {!chat.transport && chat.mode !== 'ai' && (
-              <Button onClick={() => transition('ai')}>Devolver à IA</Button>
-            )}
-            {chat.mode !== 'closed' && <Button onClick={() => transition('closed')}>Encerrar</Button>}
           </div>
           {chat.transport && (
             <div className="delivery-alert" role="alert">
@@ -528,7 +534,7 @@ export function Inbox({
                 Preferência · {modes[chat.preference]} · As mensagens anteriores não serão reenviadas.
               </small>
               <Button
-                disabled={!!chat.sendBlocked}
+                disabled={!!chat.sendBlocked || !!chat.archivedAt}
                 className="outlineBtn"
                 onClick={() => {
                   if (
@@ -615,7 +621,9 @@ export function Inbox({
               Ver novas mensagens ↓
             </Button>
           )}
-          {chat.sendBlocked ? (
+          {chat.archivedAt ? (
+            <div className="composeBar">Canal arquivado · Apenas leitura</div>
+          ) : chat.sendBlocked ? (
             <div className="composeBar">Só recepção · Envios bloqueados no canal {chat.channelName}</div>
           ) : chat.transport ? (
             <div className="composeBar">Envios suspensos</div>

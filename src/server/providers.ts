@@ -247,6 +247,7 @@ export class EvolutionWhatsAppProvider implements WhatsAppProvider {
   }
   private async checked(path: string, body?: object, key?: string) {
     const r = await this.request(path, body, key);
+    if (r.status === 404) throw new Fault('instanceMissing');
     if (!r.ok) throw new Fault([401, 403].includes(r.status) ? 'permission' : 'provider');
     return r.data;
   }
@@ -284,19 +285,22 @@ export class EvolutionWhatsAppProvider implements WhatsAppProvider {
     if (!this.e.BASE_URL.startsWith('https://')) return 'unknown';
     try {
       let result = await this.request('/webhook/find/' + this.instance);
+      if (result.status === 404) throw new Fault('instanceMissing');
       if (result.status !== 200) return 'unknown';
       // Evolution 2.3.7 also returns JSON null for an instance missing from its monitor.
       if (result.data === null) {
         await this.connection();
         // Recheck after the round trip so a newly configured target wins.
         result = await this.request('/webhook/find/' + this.instance);
+        if (result.status === 404) throw new Fault('instanceMissing');
         if (result.status !== 200) return 'unknown';
         if (result.data === null) return 'free';
       }
       const record = z.object({ url: z.string().min(1), enabled: z.boolean() }).safeParse(result.data);
       if (!record.success) return 'unknown';
       return record.data.url === this.destination(channel) ? 'bomclique' : 'occupied';
-    } catch {
+    } catch (err) {
+      if (err instanceof Fault && err.code === 'instanceMissing') throw err;
       return 'unknown';
     }
   }
