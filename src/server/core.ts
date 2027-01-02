@@ -2,6 +2,9 @@ import {notifyInbox} from './live'
 export interface Env {
   HUB?: DurableObjectNamespace;
   VECTOR?: VectorizeIndex;
+  EVOLUTION_URL?: string;
+  CHANNEL_ROUTES?: string;
+  EVOLUTION_CREATE_KEY?: string;
   MASTER_KEY?: string;
   CALENDAR_ID?: string;
   CALENDAR_SECRET?: string;
@@ -53,12 +56,28 @@ export async function publish(e: Env, org: string, id: string) {
     }));
   }
 }
+export type Channel = {
+  organization_id:string; id:string; phone:string; provider:'meta'|'evolution'|'fake';
+  enabled:number; version:number; credential:string|null; hook:string|null; origin:string|null; state:string;
+};
+export function authorized(e:Env,c:Pick<Channel,'organization_id'|'id'|'phone'|'provider'|'origin'>) {
+  if(c.id==='main') return e.MODE==='local' || (c.organization_id===e.TEST_ORG && c.phone===e.TEST_PHONE_ID);
+  if(c.provider==='fake') return e.MODE==='local';
+  if(c.phone===e.TEST_PHONE_ID || (c.provider==='evolution' && c.origin!==e.EVOLUTION_URL)) return false;
+  return JSON.parse(e.CHANNEL_ROUTES || '{}')[c.phone]===c.organization_id;
+}
+// Non-main IDs are scoped without rewriting any legacy foreign keys.
+export const scoped = (c:Channel,id:string) => c.id==='main'?id:JSON.stringify([c.provider,c.id,id]);
+async function route(e:Env,phone:string){
+  const c=await e.DB.prepare('SELECT * FROM channels WHERE phone=?').bind(phone).first<Channel>();
+  return c && authorized(e,c) ? c : null;
+}
 export async function receive(e: Env, phone: string, external: string, from: string, name: string, body: string | null, time: number) {
-  const channel = await e.DB.prepare('SELECT organization_id,id FROM channels WHERE phone=?').bind(phone).first<{
-    organization_id: string;
-    id: string;
-  }>();
-  if (!channel || (e.MODE !== 'local' && (e.TEST_ORG !== channel.organization_id || e.TEST_PHONE_ID !== phone))) return;
+  const channel=await route(e,phone);
+  if (!channel?.enabled) return;
+  const recipient=from;
+  from=scoped(channel,from);
+  external=scoped(channel,external);
   const {
       organization_id: o,
       id: c
@@ -68,13 +87,13 @@ export async function receive(e: Env, phone: string, external: string, from: str
     contact = uuid();
   const conv = "SELECT v.id FROM conversations v JOIN contact_identities i ON i.organization_id=v.organization_id AND i.contact=v.contact WHERE v.organization_id=? AND v.channel=? AND i.id=?";
   try {
-    await batch(e, [q("INSERT INTO incoming_events(organization_id,id,channel,kind) VALUES(?,?,?,?)", external, c, body ? 'text' : 'media'), q("INSERT INTO contacts(organization_id,id,name) SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM contact_identities WHERE organization_id=? AND id=?)", contact, name || from, o, from), q("INSERT OR IGNORE INTO contact_identities(organization_id,id,contact) VALUES(?,?,?)", from, contact), q(`INSERT INTO conversations(organization_id,id,channel,contact,last_in,mode,unread,handoff)
+    await batch(e, [q("INSERT INTO incoming_events(organization_id,id,channel,kind) VALUES(?,?,?,?)", external, c, body ? 'text' : 'media'), q("INSERT INTO contacts(organization_id,id,name) SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM contact_identities WHERE organization_id=? AND id=?)", contact, name || from, o, from), q("INSERT OR IGNORE INTO contact_identities(organization_id,id,contact,recipient) VALUES(?,?,?,?)", from, contact, recipient), q(`INSERT INTO conversations(organization_id,id,channel,contact,last_in,mode,unread,handoff)
  SELECT ?,?,?,contact,min(?,unixepoch()),?,1,? FROM contact_identities WHERE organization_id=? AND id=?
  ON CONFLICT(organization_id,channel,contact) DO UPDATE SET last_in=max(last_in,excluded.last_in),updated=unixepoch(),unread=unread+1,
  handoff=CASE WHEN excluded.mode='human' AND mode!='human' THEN 'media' ELSE handoff END,
  preference=CASE WHEN mode='closed' THEN 'ai' ELSE preference END,
  mode=CASE WHEN excluded.mode='human' THEN 'human' WHEN mode='closed' THEN 'ai' ELSE mode END,
- version=version+CASE WHEN excluded.mode='human' OR mode='closed' THEN 1 ELSE 0 END`, uuid(), c, time, body ? 'ai' : 'human', body?null:'media',o, from), q(`INSERT INTO messages(organization_id,id,conversation,external,body,author,status) VALUES(?,?,(${conv}),?,?,'contact','received')`, id, o, c, from, external, body || 'Conteúdo não suportado • Atendimento humano necessário'), q(`INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'ai' FROM conversations WHERE organization_id=? AND id=(${conv}) AND mode='ai' AND transport IS NULL`, id, o, o, c, from)]).then(async r => {
+ version=version+CASE WHEN excluded.mode='human' OR mode='closed' THEN 1 ELSE 0 END`, uuid(), c, time, body ? 'ai' : 'human', body?null:'media',o, from), q(`INSERT INTO messages(organization_id,id,conversation,external,body,author,status) VALUES(?,?,(${conv}),?,?,'contact','received')`, id, o, c, from, external, body || 'Conteúdo não suportado • Atendimento humano necessário'), q(`INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'ai' FROM conversations WHERE organization_id=? AND id=(${conv}) AND mode='ai' AND transport IS NULL`, id, o, o, c, from), q("UPDATE channels SET received=unixepoch(),last_event=unixepoch() WHERE organization_id=? AND id=? AND enabled=1",c), q("INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)",uuid())]).then(async r => {
       await notifyInbox(e,o,undefined,id);
       if (r[5].meta.changes) await publish(e, o, id);
     });
@@ -82,18 +101,28 @@ export async function receive(e: Env, phone: string, external: string, from: str
     if (!(await q("SELECT 1 FROM incoming_events WHERE organization_id=? AND id=?", external).first())) throw err;
   }
 }
-export async function delivery(e: Env, phone: string, id: string, status: string) {
-  if (e.MODE !== 'local' && (!e.TEST_ORG || phone !== e.TEST_PHONE_ID ||
-    !await query(e, e.TEST_ORG)("SELECT 1 FROM channels WHERE organization_id=? AND phone=?",phone).first())) return;
-  const rank = ['accepted', 'sent', 'failed', 'delivered', 'read'];
-  if (!rank.includes(status)) return;
-  const changed=await e.DB.prepare(`UPDATE messages SET status=? WHERE organization_id=(SELECT organization_id FROM channels WHERE phone=?) AND external=? AND author!='contact' AND status IN ('${rank.slice(0, rank.indexOf(status)).filter(s=>s!=='failed').join("','")}') RETURNING organization_id,conversation,id`).bind(status, phone, id).first<{organization_id:string,conversation:string,id:string}>();
-  if(changed){
-    const {organization_id:o,conversation:v}=changed
-    if(status==='failed')await query(e,o)(`UPDATE conversations SET transport='failed',diagnostic=NULL,version=version+1
-      WHERE organization_id=?1 AND id=?2 AND transport IS NULL AND EXISTS(
-      SELECT 1 FROM pending_jobs j WHERE j.organization_id=?1 AND j.conversation=?2 AND j.version=conversations.version AND (j.id=?3 OR j.lease=?3))`,v,changed.id).run()
-    await notifyInbox(e,o,v)
+export function applyReceipt(e:Env,o:string,channel:string,external:string) {
+  return query(e,o)(`UPDATE messages AS m SET (status,callback_code)=
+    (SELECT status,code FROM receipts WHERE organization_id=?1 AND channel=?2 AND external=?3)
+    WHERE organization_id=?1 AND external=?3 AND author!='contact'
+    AND conversation IN (SELECT id FROM conversations WHERE organization_id=?1 AND channel=?2)
+    AND EXISTS(SELECT 1 FROM receipts r WHERE r.organization_id=?1 AND r.channel=?2 AND r.external=?3
+    AND (m.status='accepted' OR (m.status='sent' AND r.status!='sent') OR (m.status='delivered' AND r.status='read')))`,channel,external);
+}
+export async function delivery(e: Env, phone: string, id: string, status: string,code:number|null=null) {
+  const c=await route(e,phone);
+  if(!c || !['sent','failed','delivered','read'].includes(status)) return;
+  const o=c.organization_id,q=query(e,o),external=scoped(c,id);
+  const results=await batch(e,[
+    q(`INSERT INTO receipts(organization_id,channel,external,status,code) VALUES(?,?,?,?,?)
+      ON CONFLICT DO UPDATE SET status=excluded.status,code=excluded.code
+      WHERE (status='sent' AND excluded.status!='sent') OR (status='delivered' AND excluded.status='read')`,c.id,external,status,code),
+    q("UPDATE channels SET last_event=unixepoch(),last_delivery=?2,error=CASE WHEN ?4=131030 AND enabled=1 THEN '131030' ELSE error END WHERE organization_id=?1 AND id=?3 AND changes()=1",status,c.id,code),
+    applyReceipt(e,o,c.id,external)
+  ]);
+  if(results[2].meta.changes){
+    const m=await q("SELECT conversation FROM messages WHERE organization_id=? AND external=?",external).first<{conversation:string}>();
+    if(m)await notifyInbox(e,o,m.conversation);
   }
 }
 export async function takeover(e: Env, o: string, id: string, mode: string, user: string) {

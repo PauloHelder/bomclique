@@ -37,7 +37,8 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     await a('auth/sign-out', {});
     await a('orgs', undefined, 401);
     await a('auth/sign-in/email', user);
-    await b('auth/sign-up/email', account());
+    const other = account();
+    await b('auth/sign-up/email', other);
     const { id } = await a<{ id: string }>('orgs', {
       name: 'Teste local',
     });
@@ -173,6 +174,24 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
       )
       .toBe('simulated');
     await b(studio + '?section=pipeline', undefined, 403);
+    await a(path + 'member', { email: other.email, role: 'agent' });
+    await b(path + 'channels', { action: 'disable', id: 'main', version: 1 }, 403);
+    await b(path + 'channels', undefined, 403);
+    expect(await a(path + 'channel-list')).toMatchObject([{ id: 'main' }]);
+    expect(await a(path + 'channels')).toMatchObject({ rows: [{ id: 'main' }] });
+    const second = await a<{ id: string }>(path + 'channels', {
+      action: 'add',
+      name: 'Filial',
+      provider: 'fake',
+      external: 'local',
+      profile: 'main',
+      consent: true,
+    });
+    await a(path + 'channels', { action: 'simulate', id: second.id, version: 1, body: 'Horário?' });
+    expect(await b(path + 'chats?channel=' + second.id)).toMatchObject([{ channelName: 'Filial' }]);
+    expect(await b(path + 'chats?channel=main')).toMatchObject([{ channel: 'main' }]);
+    await a(path + 'channels', { action: 'disable', id: second.id, version: 1 });
+    expect(await b(path + 'chats?channel=' + second.id)).toMatchObject([{ channelName: 'Filial' }]);
     await a(path + 'mode', {
       id: chat.id,
       mode: 'human',

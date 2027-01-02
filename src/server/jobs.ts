@@ -1,12 +1,18 @@
-import { batch, publish, query, uuid, type Env } from './core';
+import {
+  applyReceipt,
+  authorized,
+  scoped,
+  type Channel,
+  batch,
+  publish,
+  query,
+  uuid,
+  type Env,
+} from './core';
 import { notifyInbox } from './live';
 import { respond } from './engine';
-import { FakeWhatsAppProvider, MetaWhatsAppProvider, sendFailure, type WhatsAppProvider } from './providers';
-export async function consume(
-  e: Env,
-  id: string,
-  provider: WhatsAppProvider = e.MODE === 'local' ? new FakeWhatsAppProvider() : new MetaWhatsAppProvider(e),
-) {
+import { providerFor, sendFailure, type WhatsAppProvider } from './providers';
+export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvider, 'send'>) {
   const lease = uuid();
   const job = await e.DB.prepare(
     `UPDATE pending_jobs SET state='working',tries=tries+1,lease=?,due=unixepoch()+90
@@ -38,7 +44,7 @@ export async function consume(
       }),
     );
     const data = await q(
-      `SELECT i.id recipient,c.phone,m.body FROM conversations x
+      `SELECT coalesce(i.recipient,i.id) recipient,c.*,m.body FROM conversations x
  JOIN channels c ON c.organization_id=x.organization_id AND c.id=x.channel
  JOIN contact_identities i ON i.organization_id=x.organization_id AND i.contact=x.contact
  JOIN messages m ON m.organization_id=x.organization_id AND m.conversation=x.id
@@ -47,11 +53,13 @@ export async function consume(
       version,
       kind,
       id,
-    ).first<{
-      recipient: string;
-      phone: string;
-      body: string;
-    }>();
+    ).first<
+      Channel & {
+        recipient: string;
+        phone: string;
+        body: string;
+      }
+    >();
     const finish = (state: string, reason: string) =>
       q(
         "UPDATE pending_jobs SET state=?2,reason=?3 WHERE organization_id=?1 AND id=?4 AND lease=?5 AND state='working'",
@@ -60,8 +68,14 @@ export async function consume(
         id,
         lease,
       );
-    if (!data || (e.MODE !== 'local' && (o !== e.TEST_ORG || data.phone !== e.TEST_PHONE_ID))) {
+    if (!data?.enabled || !authorized(e, data) || (data.provider === 'evolution' && data.state !== 'open')) {
       await finish('cancelled', 'version/window/channel').run();
+      return;
+    }
+    try {
+      provider ??= await providerFor(e, data);
+    } catch {
+      await finish('cancelled', 'config').run();
       return;
     }
     let text: string | null = data.body;
@@ -108,6 +122,7 @@ export async function consume(
       q(
         `UPDATE pending_jobs SET state='sending',due=unixepoch()+90 WHERE organization_id=? AND id=? AND lease=? AND state='working'
  AND EXISTS(SELECT 1 FROM conversations WHERE organization_id=? AND id=? AND version=? AND mode=? AND transport IS NULL AND last_in>unixepoch()-86400)
+ AND EXISTS(SELECT 1 FROM channels WHERE organization_id=? AND id=? AND version=? AND enabled=1 AND (provider!='evolution' OR state='open'))
  AND (kind='human' OR EXISTS(SELECT 1 FROM runs r WHERE r.organization_id=? AND r.id=? AND r.reply IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM json_each(r.sources) src WHERE
  CASE WHEN json_extract(src.value,'$.doc')='FAQ' THEN NOT EXISTS(
@@ -120,6 +135,9 @@ export async function consume(
         v,
         version,
         kind,
+        o,
+        data.id,
+        data.version,
         o,
         id,
       ),
@@ -140,7 +158,7 @@ export async function consume(
     } catch {
       outcome = sendFailure(null);
     }
-    const external = typeof outcome === 'string' && outcome ? outcome : null;
+    const external = typeof outcome === 'string' && outcome ? scoped(data, outcome) : null;
     const failure = typeof outcome === 'string' ? (external ? null : sendFailure(null)) : outcome;
     const state = !failure
       ? 'accepted'
@@ -198,6 +216,32 @@ export async function consume(
           version,
         ),
       );
+    result.push(
+      q(
+        `UPDATE channels SET last_delivery=coalesce((SELECT status FROM receipts WHERE organization_id=?1 AND channel=?4 AND external=?6),?2),
+      error=CASE WHEN ?3=131030 AND enabled=1 THEN '131030' ELSE error END
+      WHERE organization_id=?1 AND id=?4 AND version=?5`,
+        state,
+        failure?.metaCode ?? null,
+        data.id,
+        data.version,
+        external,
+      ),
+    );
+    if (external) result.push(applyReceipt(e, o, data.id, external));
+    if (
+      failure?.category === 'permanent' &&
+      ([190, 131031].includes(failure.metaCode ?? 0) ||
+        (failure.metaCode !== 131030 && [401, 403].includes(failure.httpStatus ?? 0)))
+    )
+      result.push(
+        q(
+          "UPDATE channels SET enabled=0,state='error',error=?2 WHERE organization_id=?1 AND id=?3 AND version=?4",
+          String([190, 131031].includes(failure.metaCode ?? 0) ? failure.metaCode : 'auth'),
+          data.id,
+          data.version,
+        ),
+      );
     // A lease already classified as unknown by the reconciler cannot be reopened.
     result.unshift(
       q(
@@ -221,6 +265,11 @@ export async function consume(
   }
 }
 export async function reconcile(e: Env) {
+  await e.DB.prepare(
+    'DELETE FROM receipts WHERE rowid IN (SELECT rowid FROM receipts WHERE created<unixepoch()-604800 LIMIT 100)',
+  )
+    .bind()
+    .run();
   const rows = await e.DB.prepare(
     "SELECT id,organization_id,state,lease,tries FROM pending_jobs WHERE state IN ('ready','retry','working','sending') AND due<=unixepoch() ORDER BY due LIMIT 8",
   ).all<{

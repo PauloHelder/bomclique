@@ -32,7 +32,7 @@ export async function overview(e: Env, o: string, section: string, id?: string) 
       return {
         profiles: await profiles(),
         channels: await rows(
-          'SELECT c.id,a.profile FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND c.id=a.id WHERE c.organization_id=?',
+          'SELECT c.id,c.name,a.profile FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND c.id=a.id WHERE c.organization_id=?',
         ),
       };
     case 'documents':
@@ -162,7 +162,7 @@ export async function mutate(e: Env, o: string, user: string, raw: unknown) {
               id,
             ),
         q(
-          "UPDATE conversations SET version=version+1 WHERE organization_id=? AND channel=? AND mode='ai'",
+          "UPDATE channels SET version=version+1 WHERE organization_id=? AND id=?",
           channel,
         ),
         audit,

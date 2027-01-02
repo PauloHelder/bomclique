@@ -6,6 +6,7 @@ import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { Info, CheckCheck, Check, ArrowLeft, X, Search, MessagesSquare } from 'lucide-react';
 import { Button, Avatar, api, modes, type Context, type Mode } from './ui';
 type Chat = {
+  channelName: string;
   name: string;
   id: string;
   snippet: string;
@@ -49,7 +50,7 @@ const status: Record<string, string> = {
   working: 'A processar',
   prepared: 'Resposta preparada',
   sending: 'A enviar',
-  accepted: 'Aceite pela Meta',
+  accepted: 'Aceite pelo fornecedor',
   sent: 'Enviada',
   received: 'Recebida',
   read: 'Lida',
@@ -108,6 +109,11 @@ export function Inbox({
 }: Context & {
   revision: number;
 }) {
+  const [channels, setChannels] = useState<{ id: string; name: string }[]>([]);
+  const [channel, setChannel] = useState('');
+  useEffect(() => {
+    run(async () => setChannels(await api('o/' + org.id + '/channel-list')));
+  }, [org.id]);
   const base = 'o/' + org.id + '/';
   const [list, set] = useState<Chat[]>([]),
     [chat, select] = useState<Chat>(),
@@ -127,7 +133,7 @@ export function Inbox({
     sequence = useRef(0);
   const loaded = useRef<Chat[]>([]),
     timeline = useRef<Message[]>([]),
-    params = useRef({ mode: '', search: '' });
+    params = useRef({ channel: '', mode: '', search: '' });
   const selectedChat = useRef<Chat | undefined>(undefined);
   const lastRead = useRef(new Map<string, number>()),
     view = useRef(0);
@@ -175,13 +181,20 @@ export function Inbox({
       lastRead.current.delete(id);
     }
   }
-  async function load(cursor?: number, term = params.current.search, selected = params.current.mode) {
+  async function load(
+    cursor?: number,
+    term = params.current.search,
+    selected = params.current.mode,
+    route = params.current.channel,
+  ) {
     const token = ++sequence.current,
       id = current.current;
-    const reset = term !== params.current.search || selected !== params.current.mode;
+    const reset =
+      route !== params.current.channel || term !== params.current.search || selected !== params.current.mode;
     const prev = reset ? [] : loaded.current;
     if (reset) {
-      params.current = { search: term, mode: selected };
+      params.current = { channel: route, search: term, mode: selected };
+      setChannel(route);
       filter(term);
       change(selected);
       loaded.current = [];
@@ -197,6 +210,7 @@ export function Inbox({
           'chats?' +
           new URLSearchParams({
             mode: selected,
+            channel: route,
             search: term,
             cursor: String(before || Number.MAX_SAFE_INTEGER),
           }),
@@ -211,7 +225,7 @@ export function Inbox({
       ? (records.get(id) ?? (await api<Chat | null>(base + 'chat?id=' + encodeURIComponent(id))))
       : null;
     if (token !== sequence.current) return;
-    params.current = { search: term, mode: selected };
+    params.current = { channel: route, search: term, mode: selected };
     pending(false);
     next(hasNext);
     loaded.current = rows;
@@ -356,12 +370,23 @@ export function Inbox({
               }
               submit="Aplicar filtros"
               save={async (d) => {
-                await load(undefined, d.search, d.mode);
+                await load(undefined, d.search, d.mode, d.channel);
               }}
             >
               <label>
                 Contacto
                 <SearchField label="Pesquisar contactos" defaultValue={search} name="search" />
+              </label>
+              <label>
+                Canal
+                <Select name="channel" defaultValue={channel}>
+                  <option value="">Todos os canais</option>
+                  {channels.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </Select>
               </label>
               <label>
                 Atendimento
@@ -376,13 +401,17 @@ export function Inbox({
               </label>
             </DrawerForm>
           </div>
-          {(mode || search) && (
+          {(channel || mode || search) && (
             <div className="line">
-              <Badge>{[search, modes[mode as Mode]].filter(Boolean).join(' · ')}</Badge>
+              <Badge>
+                {[channels.find((c) => c.id === channel)?.name, search, modes[mode as Mode]]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </Badge>
               <Button
                 onClick={() =>
                   run(async () => {
-                    await load(undefined, '', '');
+                    await load(undefined, '', '', '');
                   })
                 }
               >
@@ -402,7 +431,7 @@ export function Inbox({
               <b className="block truncate">{c.name}</b>
               <small className="block truncate">
                 {c.transport ? 'Envio bloqueado · ' : c.handoff ? 'Transferida · ' : ''}
-                {c.snippet}
+                {c.channelName} · {c.snippet}
               </small>
             </span>
             <span>
@@ -443,7 +472,9 @@ export function Inbox({
             <Avatar name={chat.name} />
             <div className="min-w-0 flex-1">
               <b className="block truncate">{chat.name}</b>
-              <small>WhatsApp · {modes[chat.mode]}</small>
+              <small>
+                {chat.channelName} · {modes[chat.mode]}
+              </small>
             </div>
             <Button
               ref={infoButton}
@@ -474,7 +505,11 @@ export function Inbox({
               <strong>{chat.transport === 'unknown' ? 'Entrega incerta' : 'Envio bloqueado'}</strong>
               <span>
                 {chat.transport === 'unknown' ? (
-                  'Confira a entrega na Meta antes de voltar a enviar. Não haverá reenvio automático.'
+                  'Confira a entrega no fornecedor antes de voltar a enviar. Não haverá reenvio automático.'
+                ) : metaCode(chat) === 131031 ? (
+                  'Meta 131031 · Conta WhatsApp Business restrita. Solicite revisão à Meta.'
+                ) : metaCode(chat) === 190 ? (
+                  'Meta 190 · Token inválido ou expirado. Actualize a credencial.'
                 ) : metaCode(chat) === 131030 ? (
                   <>
                     Meta 131030 · Destinatário de teste não autorizado. Autorize o destinatário em WhatsApp →
@@ -549,7 +584,13 @@ export function Inbox({
                     {m.author === 'ai' ? 'IA' : m.author === 'human' ? 'Equipa' : chat.name} ·{' '}
                     {time(m.created)} ·{' '}
                     {m.status === 'accepted' && local ? 'Aceite no simulador' : status[m.status] || m.status}
-                    {m.metaCode === 131030 ? ' · Destinatário de teste não autorizado (131030)' : ''}
+                    {m.metaCode === 131031
+                      ? ' · Conta restrita (131031)'
+                      : m.metaCode === 190
+                        ? ' · Token inválido ou expirado (190)'
+                        : m.metaCode === 131030
+                          ? ' · Destinatário de teste não autorizado (131030)'
+                          : ''}
                     <JobState message={m} />
                     {m.author !== 'contact' &&
                       (m.status === 'sent' ? (
