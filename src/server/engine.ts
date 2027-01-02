@@ -1,12 +1,14 @@
+import { slotRequest } from './slotRequest';
 import { openingHours, openingQuestion } from './hours';
 import { utterance, voice, transferNotice, wantsHuman } from './dialogue';
 import { intent, schedule, validAnswer, presentFact, sentence, describeSchedule } from './rag';
 import { batch, query, uuid, type Env } from './core';
-import { Chat, Fault, profile, type Profile, actions } from './intelligence';
+import { Chat, Fault, permits, profile, type Profile, actions } from './intelligence';
 import { search, normalize, enqueue, type Source } from './knowledge';
 import {
   FakeCalendar,
   availability,
+  eligible,
   bookingOps,
   now,
   stamp,
@@ -53,6 +55,12 @@ const memory = z.object({
   qty: z.number().int().min(1).max(100).optional(),
   price: z.number().optional(),
   serviceVersion: z.number().optional(),
+  shown: z
+    .array(z.object({ resource: z.string().max(100), time: z.number().int() }))
+    .max(250)
+    .optional(),
+  date: z.iso.date().optional(),
+  period: z.enum(['morning', 'afternoon']).optional(),
   times: z.array(z.number()).max(5).optional(),
   resource: z.string().optional(),
   booking: z.string().optional(),
@@ -289,11 +297,48 @@ export async function respond(
       ).first<{ acknowledged: number }>();
       if (!prior?.acknowledged) throw new Fault('conflict');
     }
-    const services = (
+    const catalogue = (
       await q(
         'SELECT * FROM services WHERE organization_id=? AND active=1 ORDER BY name LIMIT 50',
       ).all<Service>()
     ).results;
+    const services = catalogue.filter((item) => permits(a.services, item.id));
+    const excluded = catalogue.filter((item) => !permits(a.services, item.id));
+    const mentionsExcluded = (text: string) =>
+      excluded.some((item) => normalize(text).includes(normalize(item.name)));
+    if (mentionsExcluded(msg)) throw new Fault('permission');
+    let professionals: Resource[] | undefined;
+    async function allowedProfessionals() {
+      if (!professionals) {
+        const rows = await q(
+          'SELECT * FROM resources WHERE organization_id=? ORDER BY name,id LIMIT 50',
+        ).all<Resource>();
+        professionals = rows.results.filter((r) => permits(a.resources, r.id));
+      }
+      return professionals;
+    }
+    const allowedResources = async (service: string) =>
+      (await allowedProfessionals()).filter((r) => eligible(r, service));
+    const bookable = async () => {
+      const people = await allowedProfessionals();
+      return services.filter((item) => item.duration > 0 && people.some((r) => eligible(r, item.id)));
+    };
+    const wantsConsultation =
+      /\b(?:quero|preciso de|gostaria de) (?:uma )?consulta\b/.test(msg) &&
+      !/\b(?:preco|custa|comprar)\b/.test(msg);
+    const request = slotRequest(msg);
+    const bookingIntent =
+      wantsConsultation ||
+      /\b(?:agendar|agendamento|marcar|marcacao|disponibilidade|vagas|reagendar|remarcar|cancelar|cancele)\b/.test(
+        msg,
+      );
+    const browsing = m.operation === 'create' || m.operation === 'move';
+    const byName =
+      browsing && (await allowedProfessionals()).some((person) => normalize(person.name) === msg);
+    const navigate =
+      browsing &&
+      !!(byName || request.more || request.date || request.period || request.other || /\bcom\b/.test(msg));
+    const listing = /\b(?:catalogo|servicos|produtos|opcoes)\b/.test(msg);
     let suggested: Awaited<ReturnType<Chat['generate']>> | undefined;
     if (turn) await phase(e, o, turn, 'thinking');
     const matches = services.filter((s) => msg.includes(normalize(s.name)));
@@ -313,6 +358,10 @@ export async function respond(
     if (
       e.MODE !== 'local' &&
       !directHours &&
+      !bookingIntent &&
+      !navigate &&
+      !listing &&
+      !named &&
       !confirm &&
       !follow &&
       !explicitChoice &&
@@ -361,7 +410,7 @@ export async function respond(
       delete m.prompt;
       delete m.offer;
       delete m.chosen;
-      delete m.operation;
+      if (!navigate) delete m.operation;
       delete m.times;
     }
     if (directHours) {
@@ -382,6 +431,12 @@ export async function respond(
     if (matches.length > 1) return 'Pode indicar um único serviço?';
     if (named && !confirm) {
       if (named.id !== m.service) {
+        delete m.shown;
+        if (m.requested !== 'appointment') {
+          delete m.date;
+          delete m.period;
+        }
+        delete m.resource;
         delete m.times;
         delete m.operation;
         delete m.booking;
@@ -411,9 +466,10 @@ export async function respond(
         ops.push(
           q(
             `INSERT INTO orders(organization_id,id,offer) VALUES(?1,?2,(SELECT f.id FROM offers f JOIN services s ON s.organization_id=f.organization_id AND s.id=f.service
- WHERE f.organization_id=?1 AND f.id=?2 AND f.conversation=?3 AND f.version=s.version AND s.active=1 AND f.price=s.price AND f.status='pending' AND f.expires>unixepoch()))`,
+ WHERE f.organization_id=?1 AND f.id=?2 AND f.conversation=?3 AND f.service=?4 AND f.version=s.version AND s.active=1 AND f.price=s.price AND f.status='pending' AND f.expires>unixepoch()))`,
             ref,
             v,
+            s.id,
           ),
           q("UPDATE offers SET status='confirmed' WHERE organization_id=? AND id=?", ref),
         );
@@ -447,9 +503,19 @@ export async function respond(
         return null;
       }
       if (!s || s.version !== m.serviceVersion) return null;
+      const selected = (await allowedResources(s.id)).find((r) => r.id === m.resource);
+      if (!selected) throw new Fault('permission');
+      if (
+        !turn &&
+        !cancel &&
+        !(await availability(e, o, selected, s.duration, m.chosen, new FakeCalendar(), true)).length
+      )
+        throw new Fault('busy');
       if (turn) {
         const b = await bookingOps(e, o, {
           id: m.booking || id,
+          conversation: v,
+          expectedServiceVersion: s.version,
           resource: m.resource,
           service: m.service,
           contact: conv!.contact,
@@ -470,12 +536,18 @@ export async function respond(
               start: m.chosen,
               version: (m.version || 0) + 1,
             };
+      stage = cancel ? 'Cancelado' : 'Agendado';
+      delete m.shown;
+      delete m.date;
+      delete m.period;
       const result =
         (cancel ? 'Marcação cancelada' : 'Reserva local confirmada') +
         ' · ' +
         s.name +
         ' · ' +
         stamp(m.chosen) +
+        ' com ' +
+        selected.name +
         ' (Luanda).' +
         (tid ? ' Sincronização pendente.' : '');
       delete m.prompt;
@@ -499,15 +571,24 @@ export async function respond(
       const list = turn
         ? (
             await q(
-              "SELECT * FROM appointments WHERE organization_id=? AND contact=? AND status='reserved' AND start>unixepoch() ORDER BY start LIMIT 2",
+              "SELECT * FROM appointments WHERE organization_id=? AND contact=? AND conversation=? AND status='reserved' AND start>unixepoch() ORDER BY start LIMIT 2",
               conv!.contact,
+              v,
             ).all<Appointment>()
           ).results
         : m.previewBooking
           ? [m.previewBooking]
           : [];
-      if (list.length !== 1) return null;
-      const b = list[0];
+      const permitted = list.filter(
+        (b) => permits(a.resources, b.resource) && services.some((item) => item.id === b.service),
+      );
+      if (permitted.length !== 1) return null;
+      const b = permitted[0];
+      if (!(await allowedResources(b.service)).some((r) => r.id === b.resource))
+        throw new Fault('permission');
+      delete m.date;
+      delete m.period;
+      delete m.shown;
       m.resource = b.resource;
       m.booking = b.id;
       m.version = b.version;
@@ -522,6 +603,9 @@ export async function respond(
       }
     }
     if (choice && s && m.operation) {
+      const professional = (await allowedResources(s.id)).find((r) => r.id === m.resource);
+      if (!professional) throw new Fault('permission');
+      stage = 'Agendamento em curso';
       m.topic = 'appointment';
       authorize('check_availability');
       m.chosen = choice;
@@ -531,6 +615,8 @@ export async function respond(
         (m.operation === 'move' ? 'reagendar' : 'marcar') +
         ' ' +
         s.name +
+        ' com ' +
+        professional.name +
         ' em ' +
         stamp(choice) +
         ' (Africa/Luanda)? Responda sim.'
@@ -538,54 +624,95 @@ export async function respond(
     }
     if (
       move ||
+      navigate ||
+      wantsConsultation ||
       (named && m.requested === 'appointment') ||
-      /agendar|marcar|marcacao|disponibilidade|vagas/.test(msg) ||
+      /agendar|agendamento|marcar|marcacao|disponibilidade|vagas/.test(msg) ||
       suggested?.tool === 'check_availability'
     ) {
       m.topic = 'appointment';
       authorize('check_availability');
-      if (!s?.duration) {
+      stage = 'Agendamento em curso';
+      if (request.date && !request.invalid) m.date = request.date;
+      if (request.period) m.period = request.period;
+      if (!s?.duration || (wantsConsultation && !named && !normalize(s.name).includes('consulta'))) {
         m.requested = 'appointment';
-        return 'Qual serviço pretende agendar?';
+        const names = (await bookable()).map((item) => item.name);
+        if (!names.length) return 'Não tenho serviços disponíveis para marcação.';
+        return (
+          'Qual serviço pretende agendar?' +
+          (a.tools.includes('list_services') ? ' ' + new Intl.ListFormat('pt').format(names) + '.' : '')
+        );
       }
       delete m.requested;
-      if (!move) {
+      if (!move && !(navigate && m.operation === 'move')) {
         delete m.booking;
         delete m.version;
         m.operation = 'create';
       }
-      const resources = (
-        await q('SELECT * FROM resources WHERE organization_id=? ORDER BY name LIMIT 8').all<Resource>()
-      ).results;
-      const date = msg.match(/\d{4}-\d\d-\d\d/)?.[0];
-      for (const r of resources) {
-        if (move && r.id !== m.resource) continue;
+      const candidates = await allowedResources(s.id);
+      const moving = m.operation === 'move';
+      const namedProfessional = candidates.find((r) =>
+        (' ' + msg.replace(/[.,!?]/g, ' ') + ' ').includes(' ' + normalize(r.name) + ' '),
+      );
+      delete m.times;
+      if (request.invalid)
+        return 'Indique uma data válida a partir de hoje, por exemplo no formato DD/MM/AAAA.';
+
+      if (
+        !namedProfessional &&
+        /\bcom (?:[oa] )?(?:dr[a]?\.? |profissional )?[a-z]+/.test(msg) &&
+        !request.other &&
+        !/com (?:[oa] )?(?:consulta|horario|vaga)/.test(msg)
+      )
+        return 'Não encontrei esse profissional para o serviço escolhido.';
+      const current = candidates.findIndex((r) => r.id === m.resource);
+      const options = namedProfessional
+        ? [namedProfessional]
+        : request.other
+          ? current < 0
+            ? candidates
+            : [...candidates.slice(current + 1), ...candidates.slice(0, current)]
+          : (moving || browsing) && m.resource
+            ? candidates.filter((r) => r.id === m.resource)
+            : candidates;
+      if (!options.length) return 'Não encontrei um profissional disponível para esta escolha.';
+      for (const r of options.slice(0, 8)) {
         const fake = turn ? undefined : new FakeCalendar();
-        if (fake && m.previewBooking)
+        if (fake && m.previewBooking?.resource === r.id)
           await fake.create(m.previewBooking.id, {
             start: m.previewBooking.start,
             end: m.previewBooking.start + s.duration * 60,
           });
+        const skip = new Set((m.shown ?? []).filter((x) => x.resource === r.id).map((x) => x.time));
         const times = await availability(
           e,
           o,
           r,
           s.duration,
-          date ? parseTime(date + ' 00:00') : now(),
+          m.date ? parseTime(m.date + ' 00:00') : now(),
           fake,
+          false,
+          { date: m.date, period: m.period, skip },
         );
         if (!times.length) continue;
         m.times = times;
+        m.shown = [...(m.shown ?? []), ...times.map((time) => ({ resource: r.id, time }))];
         m.resource = r.id;
         m.serviceVersion = s.version;
         return (
           'Horários de ' +
           r.name +
-          ' em Luanda. Indique o número da opção que prefere.\n\n' +
-          times.map((t, i) => i + 1 + '. ' + stamp(t)).join('\n')
+          ' para ' +
+          s.name +
+          ' (Africa/Luanda)\n\n' +
+          times.map((t, i) => i + 1 + '. ' + stamp(t)).join('\n') +
+          '\n\nEscolha pelo número ou peça mais horários. Pode indicar uma data, manhã ou tarde' +
+          (candidates.length > 1 ? ' ou outro profissional' : '') +
+          '.'
         );
       }
-      return 'Não encontrei horários livres. Quer tentar outra data?';
+      return 'Não encontrei mais vagas para essa preferência. Quer indicar outra data ou período?';
     }
     if (/\b(nao|nunca|sem)\b/.test(msg) && /comprar|encomendar|proposta|contratar/.test(msg))
       return 'Está bem. Que informação precisa?';
@@ -664,13 +791,12 @@ export async function respond(
       }
       return 'O que gostaria de saber sobre ' + s.name + '?';
     }
-    if (
-      services.length &&
-      (/catalogo|servicos|produtos|opcoes/.test(msg) || suggested?.tool === 'list_services')
-    ) {
+    if (listing || suggested?.tool === 'list_services') {
       m.topic = 'catalogue';
       authorize('list_services');
-      const names = services.map((x) => x.name);
+      const scheduling = browsing || m.requested === 'appointment' || /consulta|agend/.test(msg);
+      const names = (scheduling ? await bookable() : services).map((x) => x.name);
+      if (!names.length) return 'Não tenho opções disponíveis.';
       if (names.length === 1) return 'Temos ' + names[0] + '. O que gostaria de saber sobre este serviço?';
       if (names.length > 3)
         return 'Estes são os nossos serviços.\n\n• ' + names.join('\n• ') + '\n\nQual lhe interessa?';
@@ -719,6 +845,7 @@ export async function respond(
         .replace(/s$/, '');
       sources = sources.filter((source) => normalize(source.text).includes(day));
     }
+    sources = sources.filter((src) => !mentionsExcluded(src.title + ' ' + src.text));
     const first = sources[0];
     if (!first) {
       reason = 'search_empty';

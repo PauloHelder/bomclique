@@ -138,6 +138,8 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     });
     const agent = await a<{ id: string }>(studio, {
       op: 'profile',
+      services: '*',
+      resources: '*',
       name: 'Lia',
       personality: 'Formal',
       active: true,
@@ -153,7 +155,7 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     await a(studio, {
       op: 'resource',
       name: 'Ana',
-      rules: { days: [0, 1, 2, 3, 4, 5, 6], open: 0, close: 24 },
+      rules: { services: '*', days: [0, 1, 2, 3, 4, 5, 6], open: 0, close: 24 },
       calendar: 'fake',
     });
     async function turn(body: string, pattern: RegExp) {
@@ -180,6 +182,10 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
         { timeout: 15000, interval: 1500 },
       )
       .toBe('simulated');
+    const crm = await a<{ leads: { stage: string; booking_stage: string }[] }>(studio + '?section=pipeline');
+    expect(crm.leads).toContainEqual(
+      expect.objectContaining({ stage: 'Venda confirmada', booking_stage: 'Agendado' }),
+    );
     await b(studio + '?section=pipeline', undefined, 403);
     await a(path + 'member', { email: other.email, role: 'agent' });
     await b(path + 'channels', { action: 'disable', id: 'main', version: 1 }, 403);
