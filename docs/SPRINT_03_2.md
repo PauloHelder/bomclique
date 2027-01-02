@@ -19,3 +19,18 @@ O classificador recebe até cinco mensagens anteriores de 180 caracteres cada. N
 Em **Perfis**, defina o nome do assistente e o nome comercial da empresa atendida em campos separados. Por exemplo, use «Lia» e «Clínica Bom Sorriso». Quando o nome comercial fica vazio, a apresentação omite a empresa. O nome da organização interna nunca é usado como substituto.
 
 No Playground, teste «Saudações, qual é o horário?» e depois «E nos feriados?». A apresentação aparece uma vez. Os horários em tabela são convertidos localmente em frases e revalidados contra as fontes, sem uma chamada adicional ao modelo. Se uma FAQ formatada mudar entre tentativas de envio, a fila bloqueia a resposta anterior.
+
+## Horários de atendimento
+
+Para uma pergunta directa como «Saudações, qual é o horário de atendimento?», o motor consulta o D1 sem pedir ao modelo que classifique a intenção ou reescreva a tabela. Verifica organização, bases do perfil, visibilidade, versão e indexação. Compara os intervalos e condições por dia e valida as frases contra a fonte seleccionada. As regras de marcação e confirmação continuam separadas.
+
+Para facilitar a validação, use uma tabela com as colunas **Dia** e **Horário**, uma linha por dia ou intervalo de dias e as condições na mesma linha. O motor encaminha horários incompatíveis, incompletos ou com condições que não consegue interpretar com segurança.
+
+| Diagnóstico | Significado |
+| --- | --- |
+| `search_empty` | Não encontrou uma fonte relevante na pesquisa autorizada. |
+| `model_rejected` | A resposta gerada ou as citações falharam a validação. |
+| `schedule_ambiguous` | Os horários são incompatíveis ou insuficientes. |
+| `permission` | O perfil, horário de actividade ou permissões impedem a consulta. |
+
+Teste a pergunta com e sem saudação no Playground e no WhatsApp simulado. A apresentação pode variar com a memória da conversa. A resposta factual deve manter os mesmos dias, horas e condições.
