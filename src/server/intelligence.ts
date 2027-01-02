@@ -15,8 +15,13 @@ export const actions = [
   'handoff_to_human',
 ] as const;
 export const short = z.string().trim().min(1).max(100);
+// Missing fields in legacy JSON previously meant unrestricted access. An explicit [] always denies.
+export const selection = z.union([z.literal('*'), z.array(short).max(50)]).default('*');
+export const permits = (scope: z.infer<typeof selection>, id: string) => scope === '*' || scope.includes(id);
 export const profile = z.object({
   name: short,
+  services: selection,
+  resources: selection,
   businessName: z.string().trim().max(100).default(''),
   role: z.enum(['Vendedor', 'Atendimento', 'Agendamento', 'Personalizado']).default('Atendimento'),
   instructions: z.string().max(1500).default(''),

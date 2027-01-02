@@ -18,6 +18,7 @@ export async function overview(e: Env, o: string, section: string, id?: string) 
   const q = query(e, o);
   const rows = async (sql: string, ...args: unknown[]) => (await q(sql, ...args).all()).results;
   const services = () => rows('SELECT * FROM services WHERE organization_id=? ORDER BY name LIMIT 50');
+  const resources = () => rows('SELECT * FROM resources WHERE organization_id=? ORDER BY name LIMIT 50');
   const profiles = async () =>
     (
       await q('SELECT id,config FROM profiles WHERE organization_id=? ORDER BY created LIMIT 40').all<{
@@ -31,6 +32,11 @@ export async function overview(e: Env, o: string, section: string, id?: string) 
     case 'profiles':
       return {
         profiles: await profiles(),
+        services: await services(),
+        resources: await resources(),
+        categories: await rows(
+          "SELECT DISTINCT category id,category name FROM documents WHERE organization_id=? AND visibility='agents' ORDER BY category",
+        ),
         channels: await rows(
           'SELECT c.id,c.name,a.profile FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND c.id=a.id WHERE c.organization_id=? AND c.archived_at IS NULL',
         ),
@@ -47,7 +53,7 @@ export async function overview(e: Env, o: string, section: string, id?: string) 
     case 'pipeline':
       return {
         leads: await rows(
-          `SELECT l.id,l.stage,l.summary,t.name FROM leads l JOIN conversations c ON c.organization_id=l.organization_id AND c.id=l.id JOIN contacts t ON t.organization_id=c.organization_id AND t.id=c.contact WHERE l.organization_id=? ORDER BY l.updated DESC LIMIT 100`,
+          `SELECT l.id,l.stage,l.summary,l.booking_stage,b.start,b.status,s.name item,r.name professional,t.name FROM leads l LEFT JOIN appointments b ON b.organization_id=l.organization_id AND b.id=l.appointment LEFT JOIN services s ON s.organization_id=b.organization_id AND s.id=b.service LEFT JOIN resources r ON r.organization_id=b.organization_id AND r.id=b.resource JOIN conversations c ON c.organization_id=l.organization_id AND c.id=l.id JOIN contacts t ON t.organization_id=c.organization_id AND t.id=c.contact WHERE l.organization_id=? ORDER BY l.updated DESC LIMIT 100`,
         ),
         offers: await rows(
           `SELECT f.*,t.name customer,r.status payment FROM offers f JOIN conversations c ON c.organization_id=f.organization_id AND c.id=f.conversation JOIN contacts t ON t.organization_id=c.organization_id AND t.id=c.contact LEFT JOIN orders r ON r.organization_id=f.organization_id AND r.offer=f.id WHERE f.organization_id=? ORDER BY f.created DESC LIMIT 100`,
@@ -59,7 +65,7 @@ export async function overview(e: Env, o: string, section: string, id?: string) 
         contacts: await rows(
           'SELECT id,name FROM contacts WHERE organization_id=? ORDER BY created DESC LIMIT 100',
         ),
-        resources: await rows('SELECT * FROM resources WHERE organization_id=? ORDER BY name LIMIT 50'),
+        resources: await resources(),
         appointments: await rows(
           'SELECT a.*,t.name customer,s.name item,r.name professional FROM appointments a JOIN contacts t ON t.organization_id=a.organization_id AND t.id=a.contact JOIN services s ON s.organization_id=a.organization_id AND s.id=a.service JOIN resources r ON r.organization_id=a.organization_id AND r.id=a.resource WHERE a.organization_id=? ORDER BY start DESC LIMIT 150',
         ),
@@ -104,7 +110,7 @@ export async function overview(e: Env, o: string, section: string, id?: string) 
           v,
         ),
         appointments: await rows(
-          'SELECT a.start,a.status,a.sync FROM appointments a JOIN conversations c ON c.organization_id=a.organization_id AND c.contact=a.contact WHERE a.organization_id=? AND c.id=? ORDER BY start DESC LIMIT 5',
+          'SELECT a.start,a.status,a.sync FROM appointments a JOIN conversations c ON c.organization_id=a.organization_id AND c.contact=a.contact AND c.id=a.conversation WHERE a.organization_id=? AND c.id=? ORDER BY start DESC LIMIT 5',
           v,
         ),
       };
@@ -129,12 +135,33 @@ export async function mutate(e: Env, o: string, user: string, raw: unknown) {
     user,
   );
   const fence = q("UPDATE conversations SET version=version+1 WHERE organization_id=? AND mode='ai'");
+  async function validateSelection(table: 'services' | 'resources', ids: string[] | '*', bookable = false) {
+    if (ids === '*' || !ids.length) return;
+    const found = await q(
+      'SELECT count(*) n FROM ' +
+        table +
+        ' WHERE organization_id=? AND id IN (SELECT value FROM json_each(?))' +
+        (bookable ? ' AND duration>0' : ''),
+      JSON.stringify(ids),
+    ).first<{ n: number }>();
+    if (found?.n !== ids.length) throw new Fault('permission');
+  }
   switch (p.op) {
     case 'profile': {
-      const data = profile.parse(p),
+      const data = profile.parse(p.id ? p : { services: [], resources: [], bases: [], ...p }),
         id = z.uuid().optional().parse(p.id) || uuid();
-      if (p.id && !(await q('SELECT id FROM profiles WHERE organization_id=? AND id=?', id).first()))
-        throw new Fault('permission');
+      if (p.id) {
+        const prev = await q('SELECT config FROM profiles WHERE organization_id=? AND id=?', id).first<{
+          config: string;
+        }>();
+        if (!prev) throw new Fault('permission');
+        const old = profile.parse(JSON.parse(prev.config));
+        if (p.services === undefined) data.services = old.services;
+        if (p.resources === undefined) data.resources = old.resources;
+        if (p.bases === undefined) data.bases = old.bases;
+      }
+      await validateSelection('services', data.services);
+      await validateSelection('resources', data.resources);
       if (id === 'main') throw new Fault('invalid');
       await batch(e, [
         q(
@@ -218,23 +245,45 @@ export async function mutate(e: Env, o: string, user: string, raw: unknown) {
     }
     case 'stage': {
       const stage = z
-        .enum(['Novo', 'Qualificado', 'Proposta', 'Aguardando confirmação', 'Perdido'])
+        .enum([
+          'Novo',
+          'Qualificado',
+          'Proposta',
+          'Aguardando confirmação',
+          'Perdido',
+          'Agendamento em curso',
+          'Agendado',
+          'Atendido',
+          'Cancelado',
+          'Não compareceu',
+        ])
         .parse(p.stage);
-      await batch(e, [
+      const outcome = ['Atendido', 'Não compareceu', 'Agendado', 'Cancelado'].includes(stage);
+      const updated = await batch(e, [
         q(
-          "UPDATE leads SET stage=?2,updated=unixepoch() WHERE organization_id=?1 AND id=?3 AND stage!='Venda confirmada'",
+          "UPDATE leads SET stage=CASE WHEN stage='Venda confirmada' THEN stage ELSE ?2 END,booking_stage=CASE WHEN ?4 THEN ?2 ELSE booking_stage END,updated=unixepoch() WHERE organization_id=?1 AND id=?3 AND ((?4=0 AND stage!='Venda confirmada') OR (?4=1 AND EXISTS(SELECT 1 FROM appointments a WHERE a.organization_id=?1 AND a.id=leads.appointment AND a.status=CASE WHEN ?2='Cancelado' THEN 'cancelled' ELSE 'reserved' END)))",
           stage,
           short.parse(p.id),
+          Number(outcome),
         ),
         audit,
       ]);
+      if (!updated[0].meta.changes) throw new Fault('conflict');
       break;
     }
     case 'resource': {
       const r = entity.extend({ rules, calendar: z.string().max(300) }).parse(p),
         id = r.id || uuid();
-      if (r.id && !(await q('SELECT id FROM resources WHERE organization_id=? AND id=?', id).first()))
-        throw new Fault('permission');
+      if (r.id) {
+        const old = await q('SELECT rules FROM resources WHERE organization_id=? AND id=?', id).first<{
+          rules: string;
+        }>();
+        if (!old) throw new Fault('permission');
+        if (!(p.rules as Record<string, unknown>).services)
+          r.rules.services = rules.parse(JSON.parse(old.rules)).services;
+      }
+      if (!r.id && (p.rules as Record<string, unknown>).services === undefined) r.rules.services = [];
+      await validateSelection('services', r.rules.services, true);
       if (r.calendar && !(await calendars(e, o)).some((c) => c.id === r.calendar))
         throw new Fault('permission');
       const result = await batch(e, [

@@ -46,6 +46,7 @@ beforeEach(() => {
     'migrations/0007_send_block.sql',
     'migrations/0008_evolution_servers.sql',
     'migrations/0009_channel_lifecycle.sql',
+    'migrations/0010_booking_pipeline.sql',
     'tests/seed.sql',
   ])
     db.exec(readFileSync(f, 'utf8'));
@@ -378,9 +379,11 @@ async function setupBusiness() {
   await change('resource', {
     name: 'Ana',
     calendar: 'fake',
-    rules: { days: [0, 1, 2, 3, 4, 5, 6], open: 0, close: 24, lead: 60, buffer: 15 },
+    rules: { services: '*', days: [0, 1, 2, 3, 4, 5, 6], open: 0, close: 24, lead: 60, buffer: 15 },
   });
   await change('profile', {
+    services: '*',
+    resources: '*',
     name: 'Eva',
     role: 'Vendedor',
     active: true,
@@ -2001,4 +2004,213 @@ test('Horário • tabelas equivalentes e horários de entrega não geram confli
     await saveDocument(e, 'demo0', { category: 'Prime', title: 'Clínica', content });
   await drain();
   expect(await say(hoursInput)).toBe(naturalHours);
+});
+
+import { stamp, parseTime } from '../src/server/calendar';
+const futureDay = (n = 3) => stamp(now() + n * 86400).slice(0, 10);
+const businessRules = { days: [0, 1, 2, 3, 4, 5, 6], open: 8, close: 18, lead: 0, buffer: 0 };
+async function createFixture(op: string, data: object) {
+  return ((await change(op, data)) as { id: string }).id;
+}
+async function clinicAndShop() {
+  const common = { active: true, description: '', conditions: '' };
+  const consultation = await createFixture('service', {
+    ...common,
+    name: 'Consulta Geral',
+    duration: 30,
+    price: 1500000,
+  });
+  const yogurt = await createFixture('service', {
+    ...common,
+    name: 'Yogurte Caseiro',
+    duration: 0,
+    price: 250000,
+  });
+  const professional = (name: string, services: string[]) =>
+    createFixture('resource', { name, calendar: '', rules: { ...businessRules, services } });
+  const ana = await professional('Ana', [consultation]);
+  const bia = await professional('Bia', [consultation]);
+  const carla = await professional('Carla', []);
+  await professional('Dora', [consultation]);
+  const clinic = await createFixture('profile', {
+    name: 'Lia',
+    businessName: 'Clínica Bom Sorriso',
+    active: true,
+    role: 'Agendamento',
+    max: 25,
+    tools: [...actions],
+    bases: ['Clínica', 'FAQ'],
+    services: [consultation],
+    resources: [ana, bia, carla],
+  });
+  const shop = await createFixture('profile', {
+    name: 'Loja',
+    active: true,
+    role: 'Vendedor',
+    tools: [...actions],
+    bases: ['Loja'],
+    services: [yogurt],
+    resources: [],
+  });
+  await change('assign', { id: clinic, channel: 'main' });
+  return { clinic, shop, ana, bia, carla, consultation, yogurt };
+}
+test('Perfis • Clínica Bom Sorriso e loja partilham organização sem misturar catálogo, preços ou operações', async () => {
+  const { clinic, shop, yogurt, consultation, ana } = await clinicAndShop();
+  const ask = async (profile: string, input: string) =>
+    (await change('preview', { profile, input })) as { reply: string; tool: string };
+  for (const [profile, allowed, denied] of [
+    [clinic, 'Consulta Geral', 'Yogurte Caseiro'],
+    [shop, 'Yogurte Caseiro', 'Consulta Geral'],
+  ]) {
+    const list = await ask(profile, 'Quais os serviços?');
+    expect(list.reply).toContain(allowed);
+    expect(list.reply).not.toContain(denied);
+    expect((await ask(profile, 'Quanto custa ' + allowed + '?')).reply).toContain('Kz');
+    for (const op of ['Quanto custa ', 'Comprar ', 'Agendar ']) {
+      const result = await ask(profile, op + denied);
+      expect(result).toMatchObject({ tool: 'handoff_to_human', reason: 'permission' });
+      expect(result.reply).not.toContain(denied);
+    }
+  }
+  const empty = await createFixture('profile', { name: 'Vazio', tools: [...actions] });
+  expect((await ask(empty, 'Produtos')).reply).not.toContain('Yogurte');
+  await expect(
+    change('profile', { name: 'Outro', services: [consultation], resources: [ana] }, 'demo1'),
+  ).rejects.toThrow();
+  await expect(
+    change('resource', { name: 'Errado', calendar: '', rules: { ...businessRules, services: [yogurt] } }),
+  ).rejects.toThrow();
+  expect((await ask(shop, 'Quero agendar uma consulta')).reply).not.toContain('Yogurte');
+  await change('assign', { id: shop, channel: 'main' });
+  expect(await say('Comprar Yogurte Caseiro')).toContain('Total');
+  expect(await say('Sim')).toContain('Pagamento pendente');
+  expect(one('offers').service).toBe(yogurt);
+  expect(one('leads').stage).toBe('Venda confirmada');
+});
+test('Agenda • páginas distintas, data local, período, profissionais elegíveis e Pipeline', async () => {
+  const { ana, bia } = await clinicAndShop();
+  const day = futureDay();
+  const times = (answer: string) => Array.from(answer.matchAll(/\d{4}-\d\d-\d\d \d\d:\d\d/g), (m) => m[0]);
+  const first = await say('Agendar Consulta Geral ' + day + ' de manhã');
+  expect(first).toContain('Ana');
+  expect(first).toContain('Africa/Luanda');
+  expect(times(first)).toHaveLength(5);
+  const second = await say('Mais horários');
+  const combined = [...times(first), ...times(second)];
+  expect(new Set(combined).size).toBe(10);
+  expect(combined.every((t) => t.startsWith(day) && Number(t.slice(11, 13)) < 12)).toBe(true);
+  const afternoon = await say('À tarde');
+  expect(times(afternoon)[0]).toBe(day + ' 12:00');
+  const next = await say('Outro profissional');
+  expect(next).toContain('Bia');
+  expect(await say('Com Carla')).not.toContain('Horários de');
+  expect(await say('Com Dora')).not.toContain('Horários de');
+  const page = await say('Com Bia');
+  expect(times(page).some((t) => times(next).includes(t))).toBe(false);
+  expect(one('leads').stage).toBe('Agendamento em curso');
+  expect(await say('1')).toContain('Bia');
+  expect(one('appointments')).toBeUndefined();
+  expect(await say('Sim')).toContain('Reserva local');
+  const lead = one('leads');
+  expect(lead.stage).toBe('Agendado');
+  expect(one('appointments')).toMatchObject({
+    resource: bia,
+    conversation: lead.id,
+    start: parseTime(times(page)[0]),
+  });
+  expect(one('orders')).toBeUndefined();
+  const id = lead.id;
+  for (const stage of ['Atendido', 'Não compareceu', 'Agendado']) {
+    await change('stage', { id, stage });
+    expect(one('leads')).toMatchObject({ stage, booking_stage: stage });
+  }
+  await expect(change('stage', { id, stage: 'Venda confirmada' })).rejects.toThrow();
+  await say('Reagendar ' + futureDay(4));
+  expect(await say('Outro profissional')).toContain('Ana');
+  await say('Mais horários');
+  await say('1');
+  await say('Sim');
+  expect(one('appointments')).toMatchObject({ version: 2, resource: ana });
+  expect(one('leads').stage).toBe('Agendado');
+  expect(await say('Cancelar')).toContain('Cancelar');
+  expect(await say('Sim')).toContain('Marcação cancelada');
+  expect(one('leads').stage).toBe('Cancelado');
+  expect(one('appointments').status).toBe('cancelled');
+  expect(one('orders')).toBeUndefined();
+});
+test.each(['busy', 'ineligible'])('Agenda • revalida antes de confirmar (%s)', async (mode) => {
+  const { ana, consultation } = await clinicAndShop();
+  const day = futureDay();
+  await say('Agendar Consulta Geral ' + day);
+  await say('1');
+  if (mode === 'busy') {
+    await change('booking', {
+      id: uuid(),
+      version: 0,
+      when: day + 'T08:00',
+      contact: one('contacts').id,
+      service: consultation,
+      resource: ana,
+    });
+  } else {
+    await change('resource', {
+      id: ana,
+      name: 'Ana',
+      calendar: '',
+      rules: { ...businessRules, services: [] },
+    });
+  }
+  expect(await say('Sim')).not.toContain('Reserva local confirmada');
+  expect(db.prepare('SELECT * FROM appointments').all()).toHaveLength(mode === 'busy' ? 1 : 0);
+  expect(one('orders')).toBeUndefined();
+});
+
+test('Agenda • alteração manual entre calendários actualiza o lead e liberta o calendário anterior', async () => {
+  const { ana, bia, consultation } = await clinicAndShop();
+  await change('resource', { id: ana, name: 'Ana', calendar: 'fake', rules: businessRules });
+  const when = futureDay(8) + 'T10:00';
+  await say('Olá');
+  const booking = {
+    id: uuid(),
+    service: consultation,
+    contact: one('contacts').id,
+    resource: ana,
+    when,
+    version: 0,
+  };
+  await change('booking', booking);
+  await drain();
+  expect(one('appointments').sync).toBe('simulated');
+  expect(one('leads').stage).toBe('Agendado');
+  await change('booking', { ...booking, version: 1, resource: bia, when: futureDay(9) + 'T11:00' });
+  await drain();
+  expect(one('appointments')).toMatchObject({ resource: bia, sync: 'local', retired_calendars: '[]' });
+  const r = one("resources WHERE name='Ana'") as unknown as Resource;
+  expect(await availability(e, 'demo0', r, 30, parseTime(when), undefined, true)).toEqual([parseTime(when)]);
+  expect(await overview(e, 'demo0', 'pipeline')).toMatchObject({
+    leads: [{ stage: 'Agendado', professional: 'Bia', start: parseTime(futureDay(9) + 'T11:00') }],
+  });
+  await change('booking', { ...booking, version: 2, resource: bia, cancel: true });
+  expect(one('leads').stage).toBe('Cancelado');
+});
+test('Perfis • regras antigas conservam acesso e uma selecção vazia não é alargada na edição', async () => {
+  await setupBusiness();
+  db.exec(
+    "UPDATE profiles SET config=json_remove(config,'$.services','$.resources'); UPDATE resources SET rules=json_remove(rules,'$.services')",
+  );
+  const id = one('profiles').id;
+  expect(await say('Agendar Limpeza')).toContain('Ana');
+  await change('profile', {
+    id,
+    name: 'Lia',
+    active: true,
+    tools: [...actions],
+    services: [],
+    resources: [],
+    bases: [],
+  });
+  await change('profile', { id, name: 'Lia', active: true, tools: [...actions] });
+  expect((await agent(e, 'demo0', 'main')).a).toMatchObject({ services: [], resources: [], bases: [] });
+  expect(await say('Catálogo')).not.toContain('Limpeza');
 });

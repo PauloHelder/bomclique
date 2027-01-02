@@ -3,7 +3,72 @@ import { api, Button, Input, Skeleton, type Context } from './ui';
 import { Card, DrawerForm, Select, Textarea, EmptyState, Badge } from './components/ui/patterns';
 import './studio.css';
 type Row = { id: string; name: string };
+type Scope = '*' | string[];
+function Picker({
+  title,
+  name,
+  items,
+  initial = [],
+  allowAll = true,
+}: {
+  title: string;
+  name: string;
+  items: Row[];
+  initial?: Scope;
+  allowAll?: boolean;
+}) {
+  const [all, setAll] = useState(initial === '*');
+  const [selected, setSelected] = useState<string[]>(initial === '*' ? [] : initial);
+  const [query, setQuery] = useState('');
+  const clean = (value: string) => value.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
+  const visible = items.filter((item) => clean(item.name).includes(clean(query)));
+  return (
+    <fieldset className="scopePicker">
+      <legend>{title}</legend>
+      <input type="hidden" name={name} value={JSON.stringify(all ? '*' : selected)} />
+      {allowAll && (
+        <label className="flex! items-center">
+          <input type="checkbox" checked={all} onChange={(ev) => setAll(ev.target.checked)} /> Acesso a todos,
+          incluindo futuros
+        </label>
+      )}
+      {!all && (
+        <>
+          <Input
+            type="search"
+            aria-label={'Pesquisar ' + title}
+            placeholder="Pesquisar…"
+            value={query}
+            onChange={(ev) => setQuery(ev.target.value)}
+          />
+          <div>
+            {visible.map((item) => (
+              <label key={item.id} className="flex! items-center">
+                <input
+                  type="checkbox"
+                  checked={selected.includes(item.id)}
+                  onChange={(ev) =>
+                    setSelected(
+                      ev.target.checked ? [...selected, item.id] : selected.filter((id) => id !== item.id),
+                    )
+                  }
+                />
+                {item.name}
+              </label>
+            ))}
+            {!visible.length && <small>Sem resultados.</small>}
+          </div>
+          <small>
+            {selected.length ? selected.length + ' seleccionado(s)' : 'Sem selecção, sem acesso.'}
+          </small>
+        </>
+      )}
+    </fieldset>
+  );
+}
 type Profile = Row & {
+  services: Scope;
+  resources: Scope;
   active: boolean;
   role: string;
   instructions: string;
@@ -51,13 +116,22 @@ type Appointment = Row & {
 };
 type Data = {
   profiles: Profile[];
+  categories: Row[];
   channels: (Row & { profile: string })[];
   documents: Doc[];
   services: Service[];
   resources: Resource[];
   contacts: Row[];
   appointments: Appointment[];
-  leads: (Row & { summary: string; stage: string })[];
+  leads: (Row & {
+    summary: string;
+    stage: string;
+    booking_stage?: string;
+    start?: number;
+    item?: string;
+    professional?: string;
+    status?: string;
+  })[];
   offers: (Row & {
     customer: string;
     item: string;
@@ -97,7 +171,44 @@ type Result = {
   memory: unknown;
   turns: number;
 };
-const stages = ['Novo', 'Qualificado', 'Proposta', 'Aguardando confirmação', 'Venda confirmada', 'Perdido'];
+function BookingOptions({ data }: { data: Data }) {
+  const services = data.services.filter((item) => item.active && item.duration);
+  const [chosen, setChosen] = useState(services[0]?.id ?? '');
+  const professionals = data.resources.filter((r) => {
+    const allowed: Scope = JSON.parse(r.rules).services ?? '*';
+    return allowed === '*' || allowed.includes(chosen);
+  });
+  return (
+    <>
+      <label>
+        Serviço
+        <Select required name="service" value={chosen} onChange={(ev) => setChosen(ev.target.value)}>
+          {options(services)}
+        </Select>
+      </label>
+      <label>
+        Profissional
+        <Select required name="resource" key={chosen}>
+          {options(professionals)}
+        </Select>
+      </label>
+      {!professionals.length && <p>Sem profissionais elegíveis para este serviço.</p>}
+    </>
+  );
+}
+const stages = [
+  'Novo',
+  'Qualificado',
+  'Agendamento em curso',
+  'Agendado',
+  'Atendido',
+  'Cancelado',
+  'Não compareceu',
+  'Proposta',
+  'Aguardando confirmação',
+  'Venda confirmada',
+  'Perdido',
+];
 const tools = {
   search_knowledge: 'Consultar bases',
   list_services: 'Listar serviços',
@@ -269,7 +380,9 @@ export function Studio({ org, run, local, section }: Context & { section: string
           save('profile', {
             ...f,
             id: a?.id,
-            bases: csv(f.bases),
+            bases: JSON.parse(f.bases),
+            services: JSON.parse(f.services),
+            resources: JSON.parse(f.resources),
             tools: Object.keys(tools).filter((k) => f[k]),
             approval: !!f.approval,
             active: !!f.active,
@@ -304,7 +417,17 @@ export function Studio({ org, run, local, section }: Context & { section: string
             <option value="openai">OpenAI</option>
           </Select>
         </label>
-        {field('bases', 'Bases por categoria, separadas por vírgula', a?.bases.join(', ') || 'FAQ')}
+        <Picker
+          title="Bases de conhecimento"
+          name="bases"
+          allowAll={false}
+          initial={a?.bases ?? ['FAQ']}
+          items={[...new Set(['FAQ', ...d.categories.map((c) => c.name), ...(a?.bases ?? [])])].map(
+            (name) => ({ id: name, name }),
+          )}
+        />
+        <Picker title="Serviços e produtos" name="services" initial={a?.services} items={d.services} />
+        <Picker title="Profissionais" name="resources" initial={a?.resources} items={d.resources} />
         <h3>Permissões</h3>
         {Object.entries(tools).map(([key, title]) =>
           check(key, title, (a?.tools || ['search_knowledge', 'handoff_to_human']).includes(key)),
@@ -396,6 +519,7 @@ export function Studio({ org, run, local, section }: Context & { section: string
             name: f.name,
             calendar: f.calendar,
             rules: {
+              services: JSON.parse(f.services),
               days: csv(f.days).map(Number),
               open: +f.open,
               close: +f.close,
@@ -408,6 +532,12 @@ export function Studio({ org, run, local, section }: Context & { section: string
         }
       >
         {field('name', 'Nome', r?.name)}
+        <Picker
+          title="Serviços prestados"
+          name="services"
+          initial={a.services}
+          items={d.services.filter((item) => item.duration > 0)}
+        />
         {field('days', 'Dias (domingo 0, sábado 6)', a.days.join(','))}
         {field('open', 'Abertura', a.open, 'number')}
         {field('close', 'Fecho', a.close, 'number')}
@@ -450,11 +580,24 @@ export function Studio({ org, run, local, section }: Context & { section: string
             id,
             version: a?.version || 0,
             contact: a?.contact || f.contact,
-            resource: a?.resource || f.resource,
+            resource: f.resource,
             service: a?.service || f.service,
           })
         }
       >
+        {a && (
+          <label>
+            Profissional
+            <Select name="resource" defaultValue={a.resource} required>
+              {options(
+                d.resources.filter((r) => {
+                  const services: Scope = JSON.parse(r.rules).services ?? '*';
+                  return services === '*' || services.includes(a.service);
+                }),
+              )}
+            </Select>
+          </label>
+        )}
         {!a && (
           <>
             <label>
@@ -463,18 +606,7 @@ export function Studio({ org, run, local, section }: Context & { section: string
                 {options(d.contacts)}
               </Select>
             </label>
-            <label>
-              Serviço
-              <Select name="service" required>
-                {options(d.services.filter((s) => s.active && s.duration))}
-              </Select>
-            </label>
-            <label>
-              Profissional
-              <Select name="resource" required>
-                {options(d.resources)}
-              </Select>
-            </label>
+            <BookingOptions data={d} />
           </>
         )}
         <label>
@@ -665,6 +797,27 @@ export function Studio({ org, run, local, section }: Context & { section: string
                     <Card key={l.id} className="stack">
                       <strong>{l.name}</strong>
                       <p>{l.summary}</p>
+                      {l.start && (
+                        <p>
+                          {l.booking_stage} · {l.item} com {l.professional}
+                          <br />
+                          {date(l.start).replace('T', ' ')} (Luanda)
+                        </p>
+                      )}
+                      {stage === 'Venda confirmada' && l.status === 'reserved' && (
+                        <Select
+                          aria-label="Estado da marcação"
+                          value={l.booking_stage}
+                          onChange={(ev) => {
+                            const next = ev.target.value;
+                            run(() => save('stage', { id: l.id, stage: next }));
+                          }}
+                        >
+                          {['Agendado', 'Atendido', 'Não compareceu'].map((value) => (
+                            <option key={value}>{value}</option>
+                          ))}
+                        </Select>
+                      )}
                       {stage !== 'Venda confirmada' && (
                         <Select
                           aria-label="Etapa"
@@ -675,7 +828,15 @@ export function Studio({ org, run, local, section }: Context & { section: string
                           }}
                         >
                           {stages
-                            .filter((s) => s !== 'Venda confirmada')
+                            .filter(
+                              (s) =>
+                                s !== 'Venda confirmada' &&
+                                (s === 'Cancelado'
+                                  ? l.status === 'cancelled'
+                                  : ['Agendado', 'Atendido', 'Não compareceu'].includes(s)
+                                    ? l.status === 'reserved'
+                                    : true),
+                            )
                             .map((s) => (
                               <option key={s}>{s}</option>
                             ))}

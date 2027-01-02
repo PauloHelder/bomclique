@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { query, uuid, batch, type Env } from './core';
-import { config, Fault, short, vault, hash, b64 } from './intelligence';
+import { config, Fault, permits, selection, short, vault, hash, b64 } from './intelligence';
 import { task, enqueue, type Task } from './knowledge';
 export type EventTime = { start: number; end: number };
 export interface CalendarProvider {
@@ -220,6 +220,7 @@ async function calendar(e: Env, o: string, id: string): Promise<CalendarProvider
 }
 export const rules = z
   .object({
+    services: selection,
     days: z.array(z.number().int().min(0).max(6)).min(1),
     open: z.number().int().min(0).max(23),
     close: z.number().int().min(1).max(24),
@@ -230,7 +231,11 @@ export const rules = z
   })
   .refine((r) => r.close > r.open);
 export type Resource = { id: string; name: string; rules: string; calendar: string; version: number };
+export const eligible = (r: Resource, service: string) =>
+  permits(rules.parse(JSON.parse(r.rules)).services, service);
 export type Appointment = EventTime & {
+  conversation?: string | null;
+  retired_calendars: string;
   id: string;
   contact: string;
   resource: string;
@@ -257,13 +262,21 @@ export async function availability(
   from: number,
   provider?: CalendarProvider,
   exact = false,
+  filter: { date?: string; period?: 'morning' | 'afternoon'; skip?: Set<number> } = {},
 ) {
   const rule = rules.parse(JSON.parse(r.rules)),
     buffer = rule.buffer * 60;
   const start = Math.ceil(Math.max(from, now() + rule.lead * 60) / 900) * 900;
   if (!duration || !Number.isFinite(start) || start > now() + 86400 * 180 || (exact && start !== from))
     return [];
-  const end = exact ? start + 900 : start + 86400 * 10;
+  const end = exact
+    ? start + 900
+    : Math.min(
+        start + 86400 * 10,
+        now() + 86400 * 180,
+        filter.date ? parseTime(filter.date + ' 00:00') + 86400 : Infinity,
+      );
+  if (start >= end) return [];
   const slots = (
     await query(e, o)(
       'SELECT slot FROM slots WHERE organization_id=? AND resource=? AND slot BETWEEN ? AND ?',
@@ -277,6 +290,13 @@ export async function availability(
   const busy = (await external?.freebusy(start - buffer, end + duration * 60 + buffer)) ?? [];
   const times: number[] = [];
   for (let t = start; t < end && times.length < 5; t += 900) {
+    const localHour = new Date((t + 3600) * 1000).getUTCHours();
+    if (
+      filter.skip?.has(t) ||
+      (filter.period === 'morning' && localHour >= 12) ||
+      (filter.period === 'afternoon' && localHour < 12)
+    )
+      continue;
     const a = t - buffer,
       b = t + duration * 60 + buffer;
     const localDate = new Date((a + 3600) * 1000),
@@ -303,6 +323,8 @@ export type Booking = {
   contact: string;
   start: number;
   version: number;
+  conversation?: string;
+  expectedServiceVersion?: number;
   cancel?: boolean;
 };
 export async function bookingOps(e: Env, o: string, b: Booking, provider?: CalendarProvider) {
@@ -315,7 +337,7 @@ export async function bookingOps(e: Env, o: string, b: Booking, provider?: Calen
     b.version,
   ).first<Appointment>();
   if (
-    (b.version && (!prior || prior.service !== b.service || prior.resource !== b.resource)) ||
+    (b.version && (!prior || prior.service !== b.service || (b.cancel && prior.resource !== b.resource))) ||
     (b.cancel && !prior)
   )
     throw new Fault('conflict');
@@ -324,13 +346,21 @@ export async function bookingOps(e: Env, o: string, b: Booking, provider?: Calen
     'SELECT duration,active,version FROM services WHERE organization_id=? AND id=?',
     b.service,
   ).first<{ duration: number; active: number; version: number }>();
-  if (!r || !s || (prior && prior.calendar !== r.calendar)) throw new Fault('invalid');
+  if (!r || !s || (prior && prior.resource === r.id && prior.calendar !== r.calendar))
+    throw new Fault('invalid');
+  if (b.conversation && prior && prior.conversation !== b.conversation) throw new Fault('permission');
+  if (b.expectedServiceVersion !== undefined && b.expectedServiceVersion !== s.version)
+    throw new Fault('conflict');
+  if (!b.cancel && !eligible(r, b.service)) throw new Fault('permission');
   if (!b.cancel && (!s.active || !(await availability(e, o, r, s.duration, b.start, provider, true)).length))
     throw new Fault('busy');
   const end = b.start + s.duration * 60,
     buffer = rules.parse(JSON.parse(r.rules)).buffer * 60;
-  const sync = r.calendar ? 'pending' : 'local',
-    tid = r.calendar ? uuid() : '';
+  const retired = new Set<string>(JSON.parse(prior?.retired_calendars ?? '[]'));
+  if (prior?.calendar) retired.add(prior.calendar);
+  retired.delete(r.calendar);
+  const sync = r.calendar || retired.size ? 'pending' : 'local',
+    tid = sync === 'pending' ? uuid() : '';
   const ops = [
     q(
       `INSERT INTO booking_checks(organization_id,id,valid) SELECT ?1,?2,
@@ -351,13 +381,16 @@ export async function bookingOps(e: Env, o: string, b: Booking, provider?: Calen
     ops.push(
       q('DELETE FROM slots WHERE organization_id=? AND appointment=?', b.id),
       q(
-        'UPDATE appointments SET start=?2,end=?3,status=?4,sync=?5,version=version+1 WHERE organization_id=?1 AND id=?6 AND version=?7',
+        'UPDATE appointments SET start=?2,end=?3,status=?4,sync=?5,resource=?8,calendar=?9,retired_calendars=?10,version=version+1 WHERE organization_id=?1 AND id=?6 AND version=?7',
         b.cancel ? prior.start : b.start,
         b.cancel ? prior.end : end,
         b.cancel ? 'cancelled' : 'reserved',
         sync,
         b.id,
         b.version,
+        r.id,
+        r.calendar,
+        JSON.stringify([...retired]),
       ),
     );
   } else
@@ -385,6 +418,29 @@ export async function bookingOps(e: Env, o: string, b: Booking, provider?: Calen
           b.id,
         ),
       );
+  // The slot, calendar task and CRM change commit or roll back together.
+  if (!prior)
+    ops.push(
+      q(
+        `UPDATE appointments SET conversation=(SELECT min(id) FROM conversations WHERE organization_id=?1 AND contact=?2 AND (?3 IS NULL OR id=?3) HAVING count(*)=1)
+     WHERE organization_id=?1 AND id=?4`,
+        b.contact,
+        b.conversation ?? null,
+        b.id,
+      ),
+    );
+  ops.push(
+    q(
+      `INSERT INTO leads(organization_id,id,stage,summary,memory,turns,appointment,booking_stage)
+     SELECT organization_id,conversation,?2,'','{}',0,id,?2 FROM appointments
+     WHERE organization_id=?1 AND id=?3 AND conversation IS NOT NULL
+     ON CONFLICT(organization_id,id) DO UPDATE SET appointment=excluded.appointment,
+       booking_stage=excluded.booking_stage,updated=unixepoch(),
+       stage=CASE WHEN leads.stage IN ('Venda confirmada','Proposta','Aguardando confirmação') THEN leads.stage ELSE excluded.stage END`,
+      b.cancel ? 'Cancelado' : 'Agendado',
+      b.id,
+    ),
+  );
   if (tid) ops.push(task(e, o, tid, 'calendar', b.id, v));
   ops.push(
     q(
@@ -406,26 +462,40 @@ export async function syncCalendar(e: Env, t: Task, provider?: CalendarProvider)
     ).first<Appointment>();
   const b = await current();
   if (!b) return true;
-  const cal = provider ?? (await calendar(e, o, b.calendar));
+
   // The same client-generated booking UUID can occur in different tenants.
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([o, b.id])));
   const id = 'bc' + Array.from(new Uint8Array(digest), (x) => x.toString(16).padStart(2, '0')).join('');
   const same = (event: EventTime | null) =>
     b.status === 'cancelled' ? !event : event?.start === b.start && event.end === b.end;
-  const found = await cal.get(id);
-  if (!same(found) && (await current())) {
-    try {
-      if (b.status === 'cancelled') await cal.delete(id);
-      else if (found) await cal.update(id, b);
-      else await cal.create(id, b);
-    } catch {
-      if (!same(await cal.get(id))) throw new Fault('provider');
+  if (b.calendar) {
+    const cal = provider ?? (await calendar(e, o, b.calendar));
+    const found = await cal.get(id);
+    if (!same(found) && (await current())) {
+      try {
+        if (b.status === 'cancelled') await cal.delete(id);
+        else if (found) await cal.update(id, b);
+        else await cal.create(id, b);
+      } catch {
+        if (!same(await cal.get(id))) throw new Fault('provider');
+      }
+    }
+    if (!same(await cal.get(id))) throw new Fault('provider');
+  }
+  // Only remove this organisation's event after the new booking is in place.
+  // Carry unfinished cleanups into the next version if a task is superseded.
+  for (const previous of JSON.parse(b.retired_calendars) as string[]) {
+    if (previous === b.calendar || !(await current())) continue;
+    const old = await calendar(e, o, previous);
+    if (await old.get(id)) {
+      if (!(await current())) return true;
+      await old.delete(id);
+      if (await old.get(id)) throw new Fault('provider');
     }
   }
-  if (!same(await cal.get(id))) throw new Fault('provider');
   await q(
-    'UPDATE appointments SET sync=?2 WHERE organization_id=?1 AND id=?3 AND version=?4',
-    e.MODE === 'local' ? 'simulated' : 'synced',
+    "UPDATE appointments SET retired_calendars='[]',sync=?2 WHERE organization_id=?1 AND id=?3 AND version=?4",
+    !b.calendar ? 'local' : e.MODE === 'local' ? 'simulated' : 'synced',
     b.id,
     b.version,
   ).run();
