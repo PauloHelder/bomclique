@@ -1,5 +1,5 @@
 import { utterance, voice, transferNotice, wantsHuman } from './dialogue';
-import { intent, schedule, validAnswer, presentFact } from './rag';
+import { intent, schedule, validAnswer, presentFact, sentence, describeSchedule } from './rag';
 import { batch, query, uuid, type Env } from './core';
 import { Chat, Fault, profile, type Profile, actions } from './intelligence';
 import { search, normalize, enqueue, type Source } from './knowledge';
@@ -123,9 +123,11 @@ export async function respond(
       if (s.doc === 'FAQ') {
         if (
           !(await q(
-            'SELECT id FROM knowledge_items WHERE organization_id=? AND id=? AND (? || answer || ?)=?',
+            'SELECT id FROM knowledge_items WHERE organization_id=? AND id=? AND answer=coalesce(?,answer) AND (? || coalesce(?,answer) || ?)=?',
             s.id,
+            s.original ?? null,
             s.prefix ?? '',
+            s.formatted ?? null,
             s.suffix ?? '',
             previous.reply,
           ).first())
@@ -166,8 +168,7 @@ export async function respond(
   const m: Memory = saved.scope && saved.scope !== scope ? {} : saved;
   m.scope = scope;
   const turns = lead?.turns ?? preview?.turns ?? 0;
-  const company = await q('SELECT name FROM organizations WHERE id=?').first<{ name: string }>();
-  const style = voice(a, company?.name || '');
+  const style = voice(a);
   const utter = utterance(input);
   let question = utter.text;
   let msg = normalize(question).replace(/[.!]+$/, '');
@@ -180,9 +181,10 @@ export async function respond(
     question = 'Qual é o horário ' + question.replace(/^e /i, '');
     msg = normalize(question);
   }
+  let formatted: string | undefined;
   let prefix = '',
     suffix = '';
-  const welcome = () => style.hello + ' ' + (m.introduced ? '' : style.intro + ' ');
+  const welcome = () => (m.introduced ? style.again + ' ' : style.hello + ' ' + style.intro + ' ');
   const social = utter.social;
   const ops: D1PreparedStatement[] = [];
   let stage = lead?.stage || m.stage || 'Novo',
@@ -248,7 +250,7 @@ export async function respond(
     if (turns >= a.max) throw new Fault('quota');
     delete m.next;
     if (utter.hello) {
-      prefix = welcome();
+      prefix = welcome().trimEnd() + '\n\n';
       m.introduced = true;
     }
     if (
@@ -546,7 +548,7 @@ export async function respond(
         return (
           'Horários de ' +
           r.name +
-          ' em Luanda. Escolha pelo número.\n' +
+          ' em Luanda. Indique o número da opção que prefere.\n\n' +
           times.map((t, i) => i + 1 + '. ' + stamp(t)).join('\n')
         );
       }
@@ -606,8 +608,8 @@ export async function respond(
         ' cada. Total ' +
         money(s.price * qty) +
         '. ' +
-        s.conditions +
-        ' Válida por 30 minutos. Responda sim para confirmar o pedido.'
+        (s.conditions.trim() ? sentence(s.conditions) + ' ' : '') +
+        'A proposta é válida por 30 minutos. Responda sim para confirmar o pedido.'
       );
     }
     if (/meu nome e|chamo-me|preciso de|autorizo|interesse/.test(msg)) {
@@ -623,7 +625,7 @@ export async function respond(
       stage = 'Qualificado';
       if (!s) return 'Que serviço lhe interessa?';
       m.topic = 'details';
-      if (a.tools.includes('propose_offer')) {
+      if (style.sales && a.tools.includes('propose_offer')) {
         m.next = 'purchase';
         return 'Posso apresentar uma proposta para ' + s.name + '?';
       }
@@ -635,9 +637,11 @@ export async function respond(
     ) {
       m.topic = 'catalogue';
       authorize('list_services');
-      return services.length
-        ? 'Temos ' + services.map((x) => x.name).join(', ') + '. Qual lhe interessa?'
-        : null;
+      const names = services.map((x) => x.name);
+      if (names.length === 1) return 'Temos ' + names[0] + '. O que gostaria de saber sobre este serviço?';
+      if (names.length > 3)
+        return 'Estes são os nossos serviços.\n\n• ' + names.join('\n• ') + '\n\nQual lhe interessa?';
+      return 'Temos ' + new Intl.ListFormat('pt').format(names) + '. Qual lhe interessa?';
     }
     if (s && (named || priceOnly || /^(?:e )?(?:mais )?(detalhes|informacoes)\??$/.test(msg))) {
       const price = asksPrice || m.requested === 'price' || suggested?.tool === 'get_price';
@@ -648,25 +652,17 @@ export async function respond(
       if (!price && a.tools.includes('get_price')) {
         m.next = 'price';
         suffix = ' Quer saber o preço?';
-      } else if (
-        s.duration &&
-        a.tools.includes('check_availability') &&
-        (style.appointments || !style.sales)
-      ) {
+      } else if (s.duration && a.tools.includes('check_availability') && style.appointments) {
         m.next = 'appointment';
-        suffix = ' Quer consultar os horários disponíveis?';
-      } else if (a.tools.includes('propose_offer')) {
+        suffix = ' ' + style.availability;
+      } else if (style.sales && a.tools.includes('propose_offer')) {
         m.next = 'purchase';
-        suffix = ' Quer que prepare uma proposta?';
+        suffix = ' ' + style.proposal;
       }
-      return (
-        s.name +
-        ' · ' +
-        (price ? money(s.price) + ' · ' : '') +
-        s.description +
-        ' ' +
-        s.conditions
-      ).trim();
+      return [price ? s.name + ' custa ' + money(s.price) : s.name, s.description, s.conditions]
+        .filter(Boolean)
+        .map(sentence)
+        .join(' ');
     }
     authorize('search_knowledge');
     if (turn) await phase(e, o, turn, 'retrieving');
@@ -694,22 +690,30 @@ export async function respond(
     if (intent(question).includes('horario')) {
       m.topic = 'hours';
       if (
-        (utter.hello || dayFollowUp || style.appointments) &&
+        style.appointments &&
+        !dayFollowUp &&
+        !style.sales &&
         a.tools.includes('check_availability') &&
         !m.times &&
         !m.prompt
       ) {
         m.next = 'appointment';
-        suffix = ' Quer consultar as vagas para uma marcação?';
+        suffix = ' ' + style.availability;
       }
     }
     if (first.doc === 'FAQ' || e.MODE === 'local') {
       sources = [first];
-      if (first.doc === 'FAQ') return first.text;
-      if (intent(question).includes('horario')) {
-        const rows = schedule(first.text);
-        if (rows.length) return 'Atendemos ' + rows.map((row) => row.join(' ')).join('; ') + '.';
-        if (!validAnswer(question, first.text, [first.text])) return null;
+      if (intent(question).includes('horario') && !normalize(question).includes('fora')) {
+        if (schedule(first.text).length) {
+          const natural = describeSchedule(question, [first.text]);
+          if (first.doc === 'FAQ' && natural) formatted = natural;
+          return natural;
+        }
+        if (first.doc !== 'FAQ' && !validAnswer(question, first.text, [first.text])) return null;
+      }
+      if (first.doc === 'FAQ' && suffix && !/[.!?]$/.test(first.text.trim())) {
+        formatted = sentence(first.text);
+        return formatted;
       }
       return first.text;
     }
@@ -727,6 +731,15 @@ export async function respond(
     )
       return null;
     sources = selected;
+    if (
+      intent(question).includes('horario') &&
+      !normalize(question).includes('fora') &&
+      selected.some((source) => schedule(source.text).length)
+    )
+      return describeSchedule(
+        question,
+        selected.map((source) => source.text),
+      );
     return answer.trim();
   }
   try {
@@ -764,11 +777,11 @@ export async function respond(
     };
   if (lead?.stage === 'Venda confirmada' && String(tool) !== 'propose_offer') stage = lead.stage;
   const summary = [m.interest, m.topic, m.requested, tool, stage].filter(Boolean).join(' · ');
-  const refs = sources.map(({ id, doc, version }) => ({
+  const refs = sources.map(({ id, doc, version, text }) => ({
     id,
     doc,
     version,
-    ...(doc === 'FAQ' ? { prefix, suffix } : {}),
+    ...(doc === 'FAQ' ? { prefix, suffix, ...(formatted ? { original: text, formatted } : {}) } : {}),
   }));
   const guard = q(
     `INSERT INTO runs(organization_id,id,conversation,agent,tool,sources,reply,reason,valid)

@@ -726,6 +726,8 @@ const timetable = `## Horários de funcionamento
 | Sábado | 08h00–14h00 |
 | Domingo | Encerrado |
 | Feriados | Mediante confirmação |`;
+const naturalHours =
+  'De segunda a sexta, atendemos das 08h00 às 18h00. Ao sábado, o horário é das 08h00 às 14h00. Ao domingo, o atendimento está encerrado. Nos feriados, atendemos mediante confirmação.';
 const hoursReply =
   'Atendemos de segunda a sexta das 08h00 às 18h00 e sábado das 08h00 às 14h00. Domingo encerrado. Feriados mediante confirmação.';
 
@@ -798,7 +800,7 @@ test('Bom Sorriso • Playground usa os dias e horas, mesmo com tabela entre chu
   expect(
     await change('preview', { profile: one('profiles').id, input: 'Quais são os horários?' }),
   ).toMatchObject({
-    reply: hoursReply,
+    reply: naturalHours,
     sources: [{ title: 'Clínica Bom Sorriso', text: expect.stringContaining(timetable) }],
   });
 });
@@ -849,7 +851,7 @@ test('Playground • combina fontes de serviços e rejeita citações inexistent
     .mockResolvedValueOnce({ response: { answer, citations: [0, 1] } })
     .mockResolvedValueOnce(proposal)
     .mockResolvedValueOnce({ response: { answer: answer + ' Preço 200 Kz.', citations: [0, 1] } });
-  expect(await mixed()).toMatchObject({ reply: expect.stringContaining('Sorriso Prime. ' + answer) });
+  expect(await mixed()).toMatchObject({ reply: expect.stringContaining('assistente virtual.\n\n' + answer) });
   expect(await mixed()).toMatchObject({ tool: 'handoff_to_human', sources: [] });
 });
 
@@ -1604,9 +1606,7 @@ test('03.2 • saudações e mensagens sociais no Playground dispensam IA e pesq
     expect(result).toMatchObject({ tool: 'social', sources: [], turns: 0 });
     if (input === 'Saudações')
       expect(result).toMatchObject({
-        reply: expect.stringContaining(
-          'Eva, assistente virtual da empresa ' + one("organizations WHERE id='demo0'").name,
-        ),
+        reply: expect.stringContaining('Eva, assistente virtual.'),
       });
   }
   expect(run).not.toHaveBeenCalled();
@@ -1826,4 +1826,84 @@ test('Canais • 404 identifica instância inexistente e eliminação não toca 
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+test.each([true, false])(
+  '03.2 • identidade comercial e horário com saudação conjunta=%s',
+  async (combined) => {
+    await setupBusiness();
+    db.exec(
+      "UPDATE organizations SET name='Tronus' WHERE id='demo0'; DELETE FROM knowledge_items WHERE organization_id='demo0'",
+    );
+    const profile = one('profiles').id;
+    await change('profile', {
+      id: profile,
+      name: 'Lia',
+      businessName: 'Clínica Bom Sorriso',
+      tone: 'formal',
+      active: true,
+      tools: [...actions],
+      bases: ['Prime'],
+    });
+    await saveDocument(e, 'demo0', { title: 'Horário', category: 'Prime', content: timetable });
+    await drain();
+    const greeting = combined ? '' : await say('Saudações');
+    const answer = await say(combined ? 'Saudações, qual é o horário?' : 'Qual é o horário?');
+    expect(greeting + answer).toContain('Sou Lia, assistente virtual da Clínica Bom Sorriso.');
+    expect(greeting + answer).not.toContain('Tronus');
+    expect(answer).toBe(
+      (combined ? 'Saudações! Sou Lia, assistente virtual da Clínica Bom Sorriso.\n\n' : '') + naturalHours,
+    );
+    expect(await say('E ao sábado?')).toBe(naturalHours);
+    expect(await say('E nos feriados?')).toBe(naturalHours);
+    expect(await say('Olá')).not.toContain('Sou Lia');
+  },
+);
+test('03.2 • FAQ em tabela preserva negações e impede reenvio após alteração', async () => {
+  await setupBusiness();
+  const original = timetable.replace('Mediante confirmação', 'Não atendemos sem confirmação');
+  db.prepare("UPDATE knowledge_items SET answer=? WHERE organization_id='demo0'").run(original);
+  const provider = { send: vi.fn(async () => sendFailure(429)) };
+  await incoming('Olá, a que horas abrem?');
+  await consume(e, id(), provider);
+  expect(provider.send).toHaveBeenCalledWith(
+    'fake0',
+    'person',
+    expect.stringContaining('Nos feriados, não atendemos sem confirmação.'),
+  );
+  db.exec(
+    "UPDATE knowledge_items SET answer='Encerrado' WHERE organization_id='demo0'; UPDATE pending_jobs SET due=0",
+  );
+  await reconcile(e);
+  await consume(e, id(), provider);
+  expect(provider.send).toHaveBeenCalledTimes(1);
+  expect(one('pending_jobs').state).toBe('handoff');
+});
+
+test('03.2 • tom acolhedor e seguimento respeitam instruções e permissões', async () => {
+  await setupBusiness();
+  const id = one('profiles').id;
+  const config = {
+    id,
+    name: 'Lia',
+    businessName: 'Clínica Bom Sorriso',
+    personality: 'Amigável',
+    active: true,
+  };
+  await change('profile', {
+    ...config,
+    role: 'Vendedor',
+    instructions: 'Não fazer propostas de venda',
+    tools: [...actions],
+  });
+  expect(await say('Olá')).toContain('É um prazer falar consigo.');
+  expect(await say('Quanto custa Limpeza?')).toMatch(/Kz\. Consulta preventiva\. Sem desconto\.$/);
+  await change('profile', { ...config, role: 'Agendamento', tools: ['search_knowledge'] });
+  expect(await say('Bom dia, a que horas abrem?')).not.toContain('disponíveis');
+  await change('profile', {
+    ...config,
+    role: 'Agendamento',
+    tools: ['search_knowledge', 'check_availability'],
+  });
+  expect(await say('A que horas abrem?')).toContain('Quer que consulte os horários disponíveis?');
 });

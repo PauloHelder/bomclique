@@ -43,28 +43,43 @@ export function utterance(input: string) {
   return { hello, social: undefined, text };
 }
 
-export function voice(a: Profile, company: string) {
+export function voice(a: Profile) {
   const style = normalize([a.tone, a.personality, a.instructions].join(' '));
   const formal = /\b(formal|profissional|respeitoso)\b/.test(style);
   const friendly = !formal && /\b(informal|descontraid[oa]|amigavel|proxim[oa]|alegre)\b/.test(style);
   const brief = /\b(breve|curt[oa]s?|direct[oa]|concis[oa]|objectiv[oa])\b/.test(style);
   const goal = normalize(a.objectives + ' ' + a.instructions);
   const appointments = /agenda|marcacao|marcar/.test(goal) || a.role === 'Agendamento';
-  const sales = /vend|proposta|compra/.test(goal) || a.role === 'Vendedor';
-  const intro = 'Sou ' + a.name + ', assistente virtual da empresa ' + company + '.';
-  const hello = formal ? 'Saudações!' : friendly ? 'Olá, tudo bem?' : 'Olá!';
+  const sales =
+    !/\b(?:nao|evit[ae]|sem)\b.{0,32}(?:vend|proposta|compra)/.test(goal) &&
+    (/vend|proposta|compra/.test(goal) || a.role === 'Vendedor');
+  const company = a.businessName.replace(/\s+/g, ' ').replace(/[.!?]+$/, '');
+  const link = /^(?:clinica|empresa|loja|farmacia|escola|agencia|oficina|associacao)\b/.test(
+    normalize(company),
+  )
+    ? ' da '
+    : /^(?:centro|hospital|banco|instituto|restaurante|hotel)\b/.test(normalize(company))
+      ? ' do '
+      : ' de ';
+  const intro = 'Sou ' + a.name + ', assistente virtual' + (company ? link + company : '') + '.';
+  const hello = formal ? 'Saudações!' : friendly ? 'Olá! É um prazer falar consigo.' : 'Olá!';
   const opener = brief
     ? 'Como posso ajudar?'
     : appointments && a.tools.includes('check_availability')
       ? 'Em que posso ajudar com a sua marcação?'
       : sales && a.tools.includes('list_services')
-        ? 'Que serviço procura?'
+        ? 'Como posso ajudar na escolha do serviço?'
         : formal
           ? 'Em que posso ajudar hoje?'
           : 'Como posso ajudar hoje?';
   return {
     intro,
     hello,
+    again: formal ? 'Olá novamente.' : 'Olá de novo!',
+    availability: formal
+      ? 'Deseja consultar os horários disponíveis para marcação?'
+      : 'Quer que consulte os horários disponíveis?',
+    proposal: friendly ? 'Quer que prepare uma proposta para si?' : 'Gostaria de receber uma proposta?',
     opener,
     appointments,
     sales,

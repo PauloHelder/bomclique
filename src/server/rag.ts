@@ -39,7 +39,7 @@ export const intent = (s: string) => norm(s)
   .replace(/\b(abrem|abre|abrir|abert[oa]s?|funcionamento|horas?|fecha[m]?|fecho|abertura|horarios?|atendem)\b/g, 'horario')
   .replace(/\b(tratamentos?|servicos?|procedimentos?)\b/g, 'servicos');
 export function schedule(text: string) {
-  const lines = text.split('\n');
+  const lines = text.split(/\r?\n/).map(line=>line.trim());
   const start = lines.findIndex(divider);
   if (start < 1) return [];
   const rows: string[][] = [];
@@ -125,4 +125,29 @@ export function validAnswer(question: string, answer: string, evidence: string[]
 export function presentFact(fact: string, prefix = '', suffix = '') {
   if (!fact.trim()) return null;
   return prefix + fact + suffix;
+}
+
+export function sentence(value: string) {
+  const text = value.trim().replace(/[ \t]+([,.!?])/g, '$1').replace(/\.{2,}$/, '.');
+  return !text || /[.!?]$/.test(text) ? text : text + '.';
+}
+
+// Keep the original cell order and validate the finished sentences against the same evidence.
+export function describeSchedule(question: string, evidence: string[]) {
+  const rows = evidence.flatMap(schedule);
+  if (!rows.length || rows.some(row => !row[0] || !row.slice(1).some(Boolean))) return null;
+  const text = rows.map(([label, ...values]) => {
+    const day = label.toLocaleLowerCase('pt');
+    const key = norm(day);
+    const when = key === 'segunda a sexta' ? 'De ' + day :
+      /^(sabado|domingo)$/.test(key) ? 'Ao ' + day :
+      /^(sabados|domingos|feriados)$/.test(key) ? 'Nos ' + day : label;
+    const value = values.filter(Boolean).join(', ').replace(/[.!]+$/, '');
+    const range = value.match(/^(?:das\s+)?(\d{1,2}(?:h\d{0,2}|:\d\d))\s*(?:[-–—]|às)\s*(\d{1,2}(?:h\d{0,2}|:\d\d))(.*)$/i);
+    if (range) return sentence(when + (key === 'sabado' ? ', o horário é das ' : ', atendemos das ') + range[1] + ' às ' + range[2] + range[3]);
+    if (/^(encerrado|fechado)$/i.test(value)) return when + ', o atendimento está ' + value.toLowerCase() + '.';
+    if (/^mediante\b/i.test(value)) return sentence(when + ', atendemos ' + value[0].toLowerCase() + value.slice(1));
+    return sentence(when + ', ' + value[0].toLowerCase() + value.slice(1));
+  }).join(' ');
+  return validAnswer(question, text, evidence) ? text : null;
 }
