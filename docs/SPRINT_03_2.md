@@ -1,0 +1,15 @@
+# Sprint 03.2 · Agente conversacional
+
+O Playground e os canais Meta e Evolution usam o mesmo motor. A simulação mantém o estado apenas durante a conversa e não grava vendas ou marcações. A personalidade é opcional no perfil existente. Não há migrações nem alterações a webhooks ou credenciais.
+
+## Como verificar
+
+1. Configure um perfil activo com nome, tom, personalidade, instruções, objectivos e as ferramentas pretendidas. Experimente «Saudações» e «Muito obrigado». O agente responde localmente, sem pesquisar documentos ou gastar chamadas de IA.
+2. Pergunte «Saudações, a que horas abrem?» e depois «E ao sábado?». Com a tabela do Bom Sorriso indexada, confira os horários, as condições e as fontes. O motor valida o texto factual antes de acrescentar a apresentação ou uma pergunta. A fila volta a verificar a FAQ ou a versão do documento antes do envio.
+3. Com um perfil de vendas, pergunte «Quanto custa?» e indique um serviço do catálogo. Aceitar a sugestão de preparar uma proposta apenas apresenta a proposta. A venda exige outra confirmação explícita após a entrega, com preço e versão válidos.
+4. Com agenda configurada, peça uma marcação, escolha um horário e diga «Obrigado». Confirme com «sim». A mensagem social deve preservar a escolha. Repetir a confirmação não cria outra reserva.
+5. Peça para falar com uma pessoa. Verifique o aviso, o motivo no Omnichannel e que novas mensagens ficam para a equipa até à retoma manual. No Playground, use **Limpar conversa** para recomeçar.
+
+## Limites
+
+O classificador recebe até cinco mensagens anteriores de 180 caracteres cada. No WhatsApp, lê apenas a conversa da organização nas últimas 24 horas. O estado do atendimento é recuperado por até sete dias de inactividade e fica associado à organização e ao perfil. Permanecem os limites de turnos e o orçamento diário de IA por organização.

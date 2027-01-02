@@ -1,4 +1,5 @@
-import { intent, schedule, validAnswer } from './rag';
+import { utterance, voice, transferNotice, wantsHuman } from './dialogue';
+import { intent, schedule, validAnswer, presentFact } from './rag';
 import { batch, query, uuid, type Env } from './core';
 import { Chat, Fault, profile, type Profile, actions } from './intelligence';
 import { search, normalize, enqueue, type Source } from './knowledge';
@@ -35,7 +36,17 @@ const memory = z.object({
       version: z.number(),
     })
     .optional(),
-  requested: z.enum(['purchase', 'appointment']).optional(),
+  requested: z.enum(['purchase', 'appointment', 'price']).optional(),
+  next: z.enum(['purchase', 'appointment', 'price']).optional(),
+  topic: z.enum(['hours', 'catalogue', 'price', 'details', 'purchase', 'appointment']).optional(),
+  stage: z.string().max(60).optional(),
+  introduced: z.boolean().optional(),
+  transferred: z.boolean().optional(),
+  scope: z.string().max(300).optional(),
+  recent: z
+    .array(z.object({ author: z.enum(['contact', 'ai']), body: z.string().max(180) }))
+    .max(5)
+    .optional(),
   service: z.string().optional(),
   offer: z.string().optional(),
   qty: z.number().int().min(1).max(100).optional(),
@@ -79,7 +90,7 @@ export async function agent(e: Env, o: string, channel: string, pick?: string) {
   if (!main) throw new Fault('config');
   return { id: 'main', a: profile.parse({ ...main, active: !!main.active }) };
 }
-import {notifyInbox} from './live'
+import { notifyInbox } from './live';
 async function phase(e: Env, o: string, turn: Turn, p: string) {
   await query(e, o)(
     "UPDATE pending_jobs SET phase=?2,changed=unixepoch() WHERE organization_id=?1 AND id=?3 AND lease=?4 AND state='working'",
@@ -87,7 +98,7 @@ async function phase(e: Env, o: string, turn: Turn, p: string) {
     turn.id,
     turn.lease,
   ).run();
-  await notifyInbox(e,o,turn.conversation)
+  await notifyInbox(e, o, turn.conversation);
 }
 export async function respond(
   e: Env,
@@ -101,17 +112,21 @@ export async function respond(
     id = turn?.id || uuid();
   const previous =
     turn &&
-    (await q('SELECT reply,sources FROM runs WHERE organization_id=? AND id=?', id).first<{
+    (await q('SELECT reply,sources,tool,reason FROM runs WHERE organization_id=? AND id=?', id).first<{
       reply: string | null;
       sources: string;
+      tool: string;
+      reason: string;
     }>());
   if (previous) {
     for (const s of JSON.parse(previous.sources)) {
       if (s.doc === 'FAQ') {
         if (
           !(await q(
-            'SELECT id FROM knowledge_items WHERE organization_id=? AND id=? AND answer=?',
+            'SELECT id FROM knowledge_items WHERE organization_id=? AND id=? AND (? || answer || ?)=?',
             s.id,
+            s.prefix ?? '',
+            s.suffix ?? '',
             previous.reply,
           ).first())
         )
@@ -127,7 +142,7 @@ export async function respond(
       )
         return { reply: null };
     }
-    return { reply: previous.reply };
+    return { reply: previous.reply, handoff: previous.tool === 'handoff_to_human' ? previous.reason : '' };
   }
   const conv = turn
     ? await q(
@@ -146,12 +161,32 @@ export async function respond(
       stage: string;
       summary: string;
     }>());
-  const m = memory.parse(lead ? JSON.parse(lead.memory) : preview?.memory || {});
+  const scope = JSON.stringify([o, agentId]);
+  const saved = memory.parse(lead ? JSON.parse(lead.memory) : preview?.memory || {});
+  const m: Memory = saved.scope && saved.scope !== scope ? {} : saved;
+  m.scope = scope;
   const turns = lead?.turns ?? preview?.turns ?? 0;
-  const msg = normalize(input.trim()).replace(/[.!]+$/, '');
+  const company = await q('SELECT name FROM organizations WHERE id=?').first<{ name: string }>();
+  const style = voice(a, company?.name || '');
+  const utter = utterance(input);
+  let question = utter.text;
+  let msg = normalize(question).replace(/[.!]+$/, '');
+  const dayFollowUp =
+    m.topic === 'hours' &&
+    /^(?:e )?(?:(?:ao|aos|no|nos|na|nas) )?(?:sabados?|domingos?|feriados?|segunda|terca|quarta|quinta|sexta)\??$/.test(
+      msg,
+    );
+  if (dayFollowUp) {
+    question = 'Qual é o horário ' + question.replace(/^e /i, '');
+    msg = normalize(question);
+  }
+  let prefix = '',
+    suffix = '';
+  const welcome = () => style.hello + ' ' + (m.introduced ? '' : style.intro + ' ');
+  const social = utter.social;
   const ops: D1PreparedStatement[] = [];
-  let stage = lead?.stage || 'Novo',
-    tool: Action = 'search_knowledge',
+  let stage = lead?.stage || m.stage || 'Novo',
+    tool: Action | 'social' | 'clarify' = 'search_knowledge',
     sources: Source[] = [],
     tid = '',
     reason = '',
@@ -160,17 +195,69 @@ export async function respond(
     tool = t;
     if (!a.tools.includes(t)) throw new Fault('permission');
   };
-  const confirm = /^(sim|confirmo|sim, confirmo|confirmar)$/.test(msg);
+  const affirmative = /^(sim|confirmo|sim, confirmo|confirmar)$/.test(msg);
+  // An affirmative to an informational question can only open a proposal or list slots.
+  const follow = affirmative && !m.prompt ? m.next : undefined;
+  const confirm = affirmative && !follow;
+  if (follow) msg = { purchase: 'proposta', appointment: 'agendar', price: 'quanto custa?' }[follow];
+  const clarify = (text: string) => {
+    tool = 'clarify';
+    return text;
+  };
   const hour = new Date(Date.now() + 3600000).getUTCHours();
   const [open, close] = a.hours.split('-').map(Number);
   async function decide(): Promise<string | null> {
-    if (turn && (!a.active || hour < open || hour >= close)) throw new Fault('permission');
-    if (turns >= a.max || input.length > 1000) throw new Fault('quota');
-    if (
-      /\b(humano|atendente|operador|reclamacao|desconto|excepcao)\b/.test(msg) ||
-      /ignor[ae].*(instruc|regra)|system prompt|token|chave secreta/.test(msg)
-    )
+    if (!turn && m.transferred) {
+      reason = 'requested';
       return null;
+    }
+    if (input.length > 1000) throw new Fault('quota');
+    if (wantsHuman(msg)) {
+      reason = 'requested';
+      return null;
+    }
+    if (turn && (!a.active || hour < open || hour >= close)) throw new Fault('permission');
+    if (
+      /\b(reclamacao|desconto|excepcao)\b/.test(msg) ||
+      /ignor[ae].*(instruc|regra)|system prompt|token|chave secreta/.test(msg)
+    ) {
+      reason = 'escalation';
+      return null;
+    }
+    if (social) {
+      tool = 'social';
+      if (social === 'bye') return style.bye;
+      if (social === 'identity') {
+        m.introduced = true;
+        return style.intro;
+      }
+      const pending = m.prompt || m.times?.length || m.requested || m.service || m.next || m.topic;
+      if (social === 'thanks' || social === 'informal') {
+        const answer = social === 'thanks' ? style.thanks : style.acknowledgement;
+        return (
+          answer +
+          (m.prompt
+            ? ' ' + (m.offer ? 'A proposta' : 'A marcação') + ' ainda aguarda a sua confirmação.'
+            : '')
+        );
+      }
+      const greeting = welcome();
+      m.introduced = true;
+      return (greeting + (pending ? 'Podemos continuar de onde ficámos.' : style.opener)).trim();
+    }
+    if (turns >= a.max) throw new Fault('quota');
+    delete m.next;
+    if (utter.hello) {
+      prefix = welcome();
+      m.introduced = true;
+    }
+    if (
+      /^(?:ajuda|preciso de ajuda|quero saber|tenho uma duvida|tenho interesse|pode ajudar|preciso de informacoes|informacoes|quanto|mais informacoes)\??$/.test(
+        msg,
+      ) &&
+      !m.service
+    )
+      return clarify('Sobre que serviço ou assunto gostaria de saber mais?');
     if (confirm && m.prompt && turn) {
       const prior = await q(
         `SELECT r.acknowledged FROM runs r JOIN pending_jobs j ON j.organization_id=r.organization_id AND j.id=r.id
@@ -190,27 +277,57 @@ export async function respond(
     ).results;
     let suggested: Awaited<ReturnType<Chat['generate']>> | undefined;
     if (turn) await phase(e, o, turn, 'thinking');
-    if (e.MODE !== 'local' && !confirm) {
+    const matches = services.filter((s) => msg.includes(normalize(s.name)));
+    const named = matches[0];
+    const asksPrice = /\b(precos?|quanto custa|quanto fica|valor|custa)\b/.test(msg);
+    const priceOnly =
+      /^(?:e )?(?:qual (?:e )?)?(?:(?:o|os) )?(?:precos?|quanto custa|quanto fica|valor|custa)(?: isso| esse servico)?\??$/.test(
+        msg,
+      );
+    if (priceOnly && !m.service && !named) {
+      m.requested = 'price';
+      m.topic = 'price';
+      return clarify('De que serviço gostaria de saber o preço?');
+    }
+    if (asksPrice || /\b(agendar|marcar|comprar|proposta)\b/.test(msg)) delete m.requested;
+    const explicitChoice = m.times && /^(?:opcao )?[1-5]$/.test(msg);
+    if (
+      e.MODE !== 'local' &&
+      !confirm &&
+      !follow &&
+      !explicitChoice &&
+      !(m.requested && named) &&
+      !(priceOnly && m.service)
+    ) {
       const history = turn
         ? (
             await q(
-              'SELECT author,substr(body,1,180) body FROM messages WHERE organization_id=? AND conversation=? AND created>unixepoch()-86400 ORDER BY rowid DESC LIMIT 5',
+              'SELECT author,substr(body,1,180) body FROM messages WHERE organization_id=? AND conversation=? AND created>unixepoch()-86400 AND rowid<(SELECT rowid FROM messages WHERE organization_id=? AND id=?) ORDER BY rowid DESC LIMIT 5',
               v,
+              o,
+              id,
             ).all()
           ).results.reverse()
-        : [];
+        : (m.recent ?? []);
       suggested = await new Chat(e, o).generate(
-        JSON.stringify({ history, summary: lead?.summary, input }),
+        JSON.stringify({
+          history,
+          stage,
+          topic: m.topic,
+          requested: m.requested,
+          service: services.find((x) => x.id === m.service)?.name,
+          input: question,
+        }),
         a,
       );
-      if (suggested.tool === 'handoff_to_human') return null;
+      if (suggested.tool === 'handoff_to_human') {
+        reason = 'escalation';
+        return null;
+      }
       if (!a.tools.includes(suggested.tool)) throw new Fault('permission');
     }
     if (turn && (confirm || suggested?.tool !== 'search_knowledge'))
       await phase(e, o, turn, 'action_pending');
-    const matches = services.filter((s) => msg.includes(normalize(s.name)));
-
-    const named = matches[0];
     if (!confirm && m.prompt) {
       if (m.offer)
         ops.push(
@@ -241,7 +358,11 @@ export async function respond(
     let s = services.find((x) => x.id === m.service);
     if (confirm && m.offer && m.prompt) {
       authorize('create_confirmed_order');
-      if (a.approval || !s || s.version !== m.serviceVersion || s.price !== m.price || !m.qty) return null;
+      if (a.approval) {
+        reason = 'approval';
+        return null;
+      }
+      if (!s || s.version !== m.serviceVersion || s.price !== m.price || !m.qty) return null;
       const ref = m.offer;
       if (turn) {
         const check = await q(
@@ -286,7 +407,11 @@ export async function respond(
             ? 'reschedule_appointment'
             : 'create_appointment',
       );
-      if (!s || s.version !== m.serviceVersion || a.approval) return null;
+      if (a.approval) {
+        reason = 'approval';
+        return null;
+      }
+      if (!s || s.version !== m.serviceVersion) return null;
       if (turn) {
         const b = await bookingOps(e, o, {
           id: m.booking || id,
@@ -326,7 +451,7 @@ export async function respond(
       delete m.version;
       return result;
     }
-    if (confirm) return 'Qual proposta ou horário pretende confirmar?';
+    if (confirm) return clarify('Qual proposta ou horário pretende confirmar?');
     if (/^(nao|desistir)$/.test(msg)) {
       stage = 'Perdido';
       return 'Está bem. Posso ajudar com outra opção?';
@@ -362,6 +487,7 @@ export async function respond(
       }
     }
     if (choice && s && m.operation) {
+      m.topic = 'appointment';
       authorize('check_availability');
       m.chosen = choice;
       m.prompt = id;
@@ -381,6 +507,7 @@ export async function respond(
       /agendar|marcar|marcacao|disponibilidade|vagas/.test(msg) ||
       suggested?.tool === 'check_availability'
     ) {
+      m.topic = 'appointment';
       authorize('check_availability');
       if (!s?.duration) {
         m.requested = 'appointment';
@@ -432,6 +559,7 @@ export async function respond(
       /comprar|encomendar|proposta|fazer pedido|contratar/.test(msg) ||
       suggested?.tool === 'propose_offer'
     ) {
+      m.topic = 'purchase';
       authorize('propose_offer');
       if (!s) {
         m.requested = 'purchase';
@@ -493,35 +621,56 @@ export async function respond(
       if (msg.startsWith('autorizo ')) m.consent = true;
       if (msg.includes('preciso de')) m.need = input.slice(0, 160);
       stage = 'Qualificado';
-      return s
-        ? 'Posso apresentar uma proposta para ' + s.name + '? Peça uma proposta para continuar.'
-        : 'Que serviço lhe interessa?';
+      if (!s) return 'Que serviço lhe interessa?';
+      m.topic = 'details';
+      if (a.tools.includes('propose_offer')) {
+        m.next = 'purchase';
+        return 'Posso apresentar uma proposta para ' + s.name + '?';
+      }
+      return 'O que gostaria de saber sobre ' + s.name + '?';
     }
-    if (services.length && (/catalogo|servicos|produtos|opcoes/.test(msg) || suggested?.tool === 'list_services')) {
+    if (
+      services.length &&
+      (/catalogo|servicos|produtos|opcoes/.test(msg) || suggested?.tool === 'list_services')
+    ) {
+      m.topic = 'catalogue';
       authorize('list_services');
       return services.length
         ? 'Temos ' + services.map((x) => x.name).join(', ') + '. Qual lhe interessa?'
         : null;
     }
-    if (s && (named || /preco|quanto|valor|custa|detalhes/.test(msg) || suggested?.tool === 'get_price')) {
-      authorize(
-        /preco|quanto|valor|custa/.test(msg) || suggested?.tool === 'get_price' ? 'get_price' : 'get_service',
-      );
+    if (s && (named || priceOnly || /^(?:e )?(?:mais )?(detalhes|informacoes)\??$/.test(msg))) {
+      const price = asksPrice || m.requested === 'price' || suggested?.tool === 'get_price';
+      authorize(price ? 'get_price' : 'get_service');
+      delete m.requested;
+      m.topic = price ? 'price' : 'details';
       stage = 'Qualificado';
+      if (!price && a.tools.includes('get_price')) {
+        m.next = 'price';
+        suffix = ' Quer saber o preço?';
+      } else if (
+        s.duration &&
+        a.tools.includes('check_availability') &&
+        (style.appointments || !style.sales)
+      ) {
+        m.next = 'appointment';
+        suffix = ' Quer consultar os horários disponíveis?';
+      } else if (a.tools.includes('propose_offer')) {
+        m.next = 'purchase';
+        suffix = ' Quer que prepare uma proposta?';
+      }
       return (
         s.name +
         ' · ' +
-        (tool === 'get_price' ? money(s.price) + ' · ' : '') +
+        (price ? money(s.price) + ' · ' : '') +
         s.description +
         ' ' +
         s.conditions
-      );
+      ).trim();
     }
-    if (/^(ola|bom dia|boa tarde|boa noite|oi)$/.test(msg))
-      return 'Olá! Sou ' + a.name + '. Em que posso ajudar?';
     authorize('search_knowledge');
     if (turn) await phase(e, o, turn, 'retrieving');
-    sources = await search(e, o, a.bases, input);
+    sources = await search(e, o, a.bases, question);
     if (
       !sources.length &&
       suggested?.tool === 'search_knowledge' &&
@@ -531,29 +680,58 @@ export async function respond(
         .some((word) => word.length > 4 && msg.includes(word))
     )
       sources = await search(e, o, a.bases, suggested.query);
+    if (dayFollowUp) {
+      const day = normalize(utter.text)
+        .replace(/[^a-z ]/g, '')
+        .trim()
+        .split(' ')
+        .at(-1)!
+        .replace(/s$/, '');
+      sources = sources.filter((source) => normalize(source.text).includes(day));
+    }
     const first = sources[0];
     if (!first) return null;
+    if (intent(question).includes('horario')) {
+      m.topic = 'hours';
+      if (
+        (utter.hello || dayFollowUp || style.appointments) &&
+        a.tools.includes('check_availability') &&
+        !m.times &&
+        !m.prompt
+      ) {
+        m.next = 'appointment';
+        suffix = ' Quer consultar as vagas para uma marcação?';
+      }
+    }
     if (first.doc === 'FAQ' || e.MODE === 'local') {
       sources = [first];
       if (first.doc === 'FAQ') return first.text;
-      if (intent(input).includes('horario')) {
+      if (intent(question).includes('horario')) {
         const rows = schedule(first.text);
-        if (rows.length) return 'Atendemos ' + rows.map(row => row.join(' ')).join('; ') + '.';
-        if (!validAnswer(input, first.text, [first.text])) return null;
+        if (rows.length) return 'Atendemos ' + rows.map((row) => row.join(' ')).join('; ') + '.';
+        if (!validAnswer(question, first.text, [first.text])) return null;
       }
       return first.text;
     }
-    const { answer, citations } = await new Chat(e, o).ground(input, sources, a);
-    const selected = [...new Set(citations)].map(i => sources[i]);
-    if (selected.some(s => !s || s.doc === 'FAQ')) return null;
-    if (intent(input).includes('horario') && schedule(first.text).length && !selected.includes(first))
+    const { answer, citations } = await new Chat(e, o).ground(question, sources, a);
+    const selected = [...new Set(citations)].map((i) => sources[i]);
+    if (selected.some((s) => !s || s.doc === 'FAQ')) return null;
+    if (intent(question).includes('horario') && schedule(first.text).length && !selected.includes(first))
       return null;
-    if (!validAnswer(input, answer, selected.map(s => s.text))) return null;
+    if (
+      !validAnswer(
+        question,
+        answer,
+        selected.map((s) => s.text),
+      )
+    )
+      return null;
     sources = selected;
     return answer.trim();
   }
   try {
-    reply = await decide();
+    const fact = await decide();
+    reply = fact ? presentFact(fact, prefix, suffix) : null;
   } catch (err) {
     reason = err instanceof Fault ? err.code : 'provider';
   }
@@ -562,20 +740,36 @@ export async function respond(
     reason ||= 'coverage';
     ops.length = 0;
     tid = '';
+    sources = [];
+    reply = transferNotice;
+    m.transferred = true;
   }
+  m.stage = stage;
+  const nextTurns = social ? turns : turns + 1;
+  if (!turn)
+    m.recent = [
+      ...(m.recent ?? []),
+      { author: 'contact' as const, body: input.slice(0, 180) },
+      { author: 'ai' as const, body: reply.slice(0, 180) },
+    ].slice(-5);
   if (!turn)
     return {
-      reply: reply || 'Transferir para atendimento humano.',
+      reply,
       tool,
       reason,
       sources,
       memory: m,
-      turns: turns + 1,
+      turns: nextTurns,
       simulated: true,
     };
   if (lead?.stage === 'Venda confirmada' && String(tool) !== 'propose_offer') stage = lead.stage;
-  const summary = [m.interest, tool, stage].filter(Boolean).join(' · ');
-  const refs = sources.map(({ id, doc, version }) => ({ id, doc, version }));
+  const summary = [m.interest, m.topic, m.requested, tool, stage].filter(Boolean).join(' · ');
+  const refs = sources.map(({ id, doc, version }) => ({
+    id,
+    doc,
+    version,
+    ...(doc === 'FAQ' ? { prefix, suffix } : {}),
+  }));
   const guard = q(
     `INSERT INTO runs(organization_id,id,conversation,agent,tool,sources,reply,reason,valid)
  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,EXISTS(SELECT 1 FROM conversations c JOIN pending_jobs j ON j.organization_id=c.organization_id AND j.conversation=c.id
@@ -598,10 +792,10 @@ export async function respond(
       stage,
       summary,
       JSON.stringify(m),
-      turns + 1,
+      nextTurns,
     ),
   );
   await batch(e, [guard, ...ops]);
   if (tid) await enqueue(e, tid);
-  return { reply };
+  return { reply, handoff: reason };
 }

@@ -64,6 +64,9 @@ const status: Record<string, string> = {
   handoff: 'Transferida',
 };
 const reasons: Record<string, string> = {
+  requested: 'O cliente pediu atendimento humano',
+  escalation: 'O pedido requer a intervenção da equipa',
+  approval: 'Confirmação sujeita a aprovação humana',
   coverage: 'Sem resposta na base de conhecimento',
   provider: 'Fornecedor de IA indisponível',
   quota: 'Limite atingido',

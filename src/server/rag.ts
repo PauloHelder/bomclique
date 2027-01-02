@@ -119,3 +119,10 @@ export function validAnswer(question: string, answer: string, evidence: string[]
   if (intent(question).includes('horario') && !norm(question).includes('fora')) return clock.test(answer);
   return true;
 }
+
+// Only wrap a fact after evidence and citations have passed validation.
+// The same prefix and suffix allow the queue to verify an exact FAQ on retry.
+export function presentFact(fact: string, prefix = '', suffix = '') {
+  if (!fact.trim()) return null;
+  return prefix + fact + suffix;
+}

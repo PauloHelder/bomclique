@@ -158,10 +158,11 @@ test('falha após commit, reconciliação, concorrência, FAQ e entrega', async 
   await delivery(e, 'fake0', String(m.external), 'sent');
   expect(one("messages WHERE author='ai'").status).toBe('read');
 });
-test('desconhecida e agente inactivo', async () => {
+test('preço sem serviço pede esclarecimento e agente inactivo transfere', async () => {
   await incoming('Quanto custa?');
   await consume(e, id());
-  expect(one('conversations').mode).toBe('human');
+  expect(one('conversations').mode).toBe('ai');
+  expect(one('runs').reply).toContain('serviço');
   db.exec("UPDATE agents SET active=0; UPDATE conversations SET mode='ai'");
   await incoming(undefined, 'm2');
   await consume(e, String(one("pending_jobs WHERE state='ready'").id));
@@ -556,16 +557,19 @@ test('C • confirmação anterior à aceitação da proposta não gera pedido',
   expect(one('orders')).toBeUndefined();
   expect(one('conversations').mode).toBe('human');
 });
-test('B • apagar a FAQ durante o intervalo de repetição impede segundo envio', async () => {
-  await incoming();
-  const provider = { send: vi.fn(async () => sendFailure(429)) };
-  await consume(e, id(), provider);
-  db.exec("DELETE FROM knowledge_items WHERE organization_id='demo0'; UPDATE pending_jobs SET due=0");
-  await reconcile(e);
-  await consume(e, id(), provider);
-  expect(provider.send).toHaveBeenCalledTimes(1);
-  expect(one('pending_jobs').state).toBe('handoff');
-});
+test.each(['Qual é o horário?', 'Saudações, a que horas abrem?'])(
+  'B • apagar a FAQ durante a repetição impede segundo envio de %s',
+  async (input) => {
+    await incoming(input);
+    const provider = { send: vi.fn(async () => sendFailure(429)) };
+    await consume(e, id(), provider);
+    db.exec("DELETE FROM knowledge_items WHERE organization_id='demo0'; UPDATE pending_jobs SET due=0");
+    await reconcile(e);
+    await consume(e, id(), provider);
+    expect(provider.send).toHaveBeenCalledTimes(1);
+    expect(one('pending_jobs').state).toBe('handoff');
+  },
+);
 test('D • refresh expirado fica visível após três falhas e não duplica a reserva', async () => {
   await setupBusiness();
   await incoming();
@@ -619,9 +623,11 @@ test('C • ausência de autorização e falha do fornecedor terminam em handoff
       throw Error('private');
     },
   } as unknown as Ai;
-  await consume(e, String(one('pending_jobs ORDER BY rowid DESC').id));
+  const notify = vi.fn(async () => 'notice');
+  await consume(e, String(one('pending_jobs ORDER BY rowid DESC').id), { send: notify });
   expect(one('runs ORDER BY rowid DESC').reason).toBe('provider');
-  expect(one('outbound_attempts')).toBeUndefined();
+  expect(notify).toHaveBeenCalledWith('fake0', 'person', expect.stringContaining('atendimento humano'));
+  expect(one('conversations')).toMatchObject({ mode: 'human', handoff: 'provider' });
 });
 test('B • contexto limitado e saída estruturada sem chamadas por documentos', async () => {
   await setupBusiness();
@@ -837,6 +843,14 @@ test('Playground • combina fontes de serviços e rejeita citações inexistent
   e.AI = { run } as unknown as Ai;
   expect(await preview()).toMatchObject({ reply: answer, sources: [{ title: 'Guia' }, { title: 'Guia' }] });
   expect(await preview()).toMatchObject({ tool: 'handoff_to_human' });
+  const mixed = () => change('preview', { profile: one('profiles').id, input: 'Saudações! ' + input });
+  run
+    .mockResolvedValueOnce(proposal)
+    .mockResolvedValueOnce({ response: { answer, citations: [0, 1] } })
+    .mockResolvedValueOnce(proposal)
+    .mockResolvedValueOnce({ response: { answer: answer + ' Preço 200 Kz.', citations: [0, 1] } });
+  expect(await mixed()).toMatchObject({ reply: expect.stringContaining('Sorriso Prime. ' + answer) });
+  expect(await mixed()).toMatchObject({ tool: 'handoff_to_human', sources: [] });
 });
 
 import { channels, configure } from '../src/server/channels';
@@ -1570,6 +1584,82 @@ test('03.1 • rejeita URL arbitrária e respostas DNS privadas ou mistas', asyn
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+test('03.2 • saudações e mensagens sociais no Playground dispensam IA e pesquisa', async () => {
+  await setupBusiness();
+  e.MODE = 'staging';
+  const run = vi.fn();
+  e.AI = { run } as unknown as Ai;
+  for (const input of [
+    'Saudações',
+    'Bom dia!',
+    'Olá, tudo fixe?',
+    'Como é que é?',
+    'Muito obrigado 🙏',
+    'Até logo!',
+    'Quem és?',
+  ]) {
+    const result = await change('preview', { profile: one('profiles').id, input });
+    expect(result).toMatchObject({ tool: 'social', sources: [], turns: 0 });
+    if (input === 'Saudações')
+      expect(result).toMatchObject({
+        reply: expect.stringContaining(
+          'Eva, assistente virtual da empresa ' + one("organizations WHERE id='demo0'").name,
+        ),
+      });
+  }
+  expect(run).not.toHaveBeenCalled();
+});
+test('03.2 • saudação com pergunta preserva FAQ e esclarece o serviço antes de propor', async () => {
+  await setupBusiness();
+  const answer = await say('Saudações, a que horas abrem?');
+  expect(answer).toContain('Eva');
+  expect(answer).toContain('De segunda a sexta, das 8h às 18h.');
+  expect(JSON.parse(String(one('runs').sources))[0].doc).toBe('FAQ');
+  expect(await say('Quanto custa?')).toContain('De que serviço');
+  expect(await say('Limpeza')).toContain('Kz');
+  expect(await say('Sim')).toContain('Sem desconto');
+  expect(await say('Obrigado!')).toContain('confirmação');
+  expect(one('orders')).toBeUndefined();
+  expect(await say('Sim')).toContain('Pagamento pendente');
+  expect(db.prepare('SELECT * FROM orders').all()).toHaveLength(1);
+});
+test('03.2 • mensagens sociais preservam a escolha e a confirmação da marcação', async () => {
+  await setupBusiness();
+  expect(await say('Agendar Limpeza')).toContain('Horários');
+  await say('Obrigado');
+  expect(await say('1')).toContain('Confirma');
+  await say('Saudações');
+  await say('OK');
+  expect(one('appointments')).toBeUndefined();
+  expect(await say('Sim')).toContain('Reserva local');
+  await say('Sim');
+  expect(db.prepare('SELECT * FROM appointments').all()).toHaveLength(1);
+});
+test.each([
+  ['Olá! Quero falar com uma pessoa', 'requested'],
+  ['Onde estacionar o carro?', 'coverage'],
+])('03.2 • transferência persistente para %s', async (input, reason) => {
+  await setupBusiness();
+  expect(await say(input)).toContain('atendimento humano');
+  expect(one('conversations')).toMatchObject({ mode: 'human', handoff: reason });
+  await incoming('Olá', uuid());
+  expect(db.prepare('SELECT * FROM pending_jobs').all()).toHaveLength(1);
+  expect(one('conversations').mode).toBe('human');
+});
+
+test('03.2 • pergunta de seguimento recupera o horário completo e preserva condições', async () => {
+  await setupBusiness();
+  await saveDocument(e, 'demo0', { title: 'Bom Sorriso', category: 'Prime', content: timetable });
+  await drain();
+  const profile = one('profiles').id;
+  const first = (await change('preview', { profile, input: 'Qual é o horário?' })) as { memory: unknown };
+  const next = (await change('preview', { profile, input: 'E ao sábado?', memory: first.memory })) as {
+    reply: string;
+  };
+  expect(next.reply).toMatch(/sábado.*14h00/i);
+  expect(next.reply).toMatch(/feriados.*confirmação/i);
 });
 
 const channelAction = (id: string, action: string, version = 1, data: object = {}) =>
