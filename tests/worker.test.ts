@@ -205,6 +205,23 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     expect(await b(path + 'chats?channel=' + second.id)).toMatchObject([{ channelName: 'Filial' }]);
     expect(await b(path + 'chats?channel=main')).toMatchObject([{ channel: 'main' }]);
     await a(path + 'channels', { action: 'disable', id: second.id, version: 1 });
+    await b(path + 'channels', { action: 'delete', id: second.id, version: 2, confirm: true }, 403);
+    await a(path + 'channels', { action: 'delete', id: second.id, version: 2, confirm: true }, 409);
+    await a(path + 'channels', { action: 'archive', id: second.id, version: 2, confirm: true });
+    const [archived] = await b<{ id: string; archivedAt: number }[]>(path + 'chats?channel=' + second.id);
+    expect(archived.archivedAt).toBeGreaterThan(0);
+    await a(path + 'mode', { id: archived.id, mode: 'human' }, 409);
+    const unused = await a<{ id: string }>(path + 'channels', {
+      action: 'add',
+      name: 'Teste',
+      provider: 'fake',
+      external: 'local',
+      profile: 'main',
+      consent: true,
+    });
+    await a(path + 'channels', { action: 'delete', id: unused.id, version: 1 }, 409);
+    await a(path + 'channels', { action: 'delete', id: unused.id, version: 1, confirm: true });
+    expect(await a(path + 'channel-list')).toHaveLength(2);
     expect(await b(path + 'chats?channel=' + second.id)).toMatchObject([{ channelName: 'Filial' }]);
     await a(path + 'mode', {
       id: chat.id,

@@ -27,6 +27,16 @@
 
 Contratos consultados na [versão 2.3.7](https://github.com/evolution-foundation/evolution-api/releases/tag/2.3.7), incluindo [instâncias](https://github.com/evolution-foundation/evolution-api/blob/2.3.7/src/api/controllers/instance.controller.ts), [webhook](https://github.com/evolution-foundation/evolution-api/blob/2.3.7/src/api/integrations/event/webhook/webhook.controller.ts) e [eventos WhatsApp](https://github.com/evolution-foundation/evolution-api/blob/2.3.7/src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts). A instalação externa precisa de validação manual antes de produção.
 
+## Gerir o ciclo de vida de um canal
+
+Aplique a migração incremental [0009_channel_lifecycle.sql](../migrations/0009_channel_lifecycle.sql) depois da 0008. O canal principal Meta é protegido. Um proprietário ou administrador pode gerir os restantes canais em **WhatsApp → Gerir canal**.
+
+- **Editar** permite alterar nome, número de apresentação, agente e credencial. Deixar a credencial vazia mantém a anterior. O ID Meta e o fornecedor são fixos.
+- **Corrigir servidor ou instância** está disponível para canais Evolution sem conversas, eventos, entregas, vínculo de webhook ou operação em curso. Seleccione um servidor aprovado e introduza de novo a chave da instância. A correcção conserva o ID do canal, substitui a credencial cifrada e gera outro segredo de webhook. Teste o acesso e verifique o webhook antes de o configurar. Um erro HTTP 404 indica que a instância não foi encontrada.
+- Para canais anteriores à migração, use **Verificar webhook** antes da correcção ou eliminação. Um segredo gerado localmente não demonstra que o webhook tenha sido instalado. Uma consulta inconclusiva ou um destino ocupado bloqueia estas operações. Se o nome antigo estiver incorrecto, use **Testar acesso** para confirmar se a instância existe.
+- **Desactivar** suspende o atendimento até uma reactivação explícita, sem repetir mensagens. **Arquivar** é permanente e conserva o canal e as conversas para consulta no Omnichat. O identificador antigo continua reservado para não misturar o histórico. Para um destino diferente, use **Adicionar canal**.
+- **Eliminar definitivamente** requer confirmação explícita e só remove o registo local de um canal não utilizado. O BomClique não invoca operações remotas de eliminação, logout ou remoção de webhook. Uma chamada que já chegou ao fornecedor não pode ser retirada.
+
 ## Operação e diagnóstico
 
 - Cada conversa conserva o seu canal. Em **Agentes IA** e **WhatsApp** a associação usa a mesma tabela de assignments. A preferência de atendimento permanece quando o transporte falha.

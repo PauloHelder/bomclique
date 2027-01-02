@@ -45,6 +45,7 @@ beforeEach(() => {
     'migrations/0006_channels.sql',
     'migrations/0007_send_block.sql',
     'migrations/0008_evolution_servers.sql',
+    'migrations/0009_channel_lifecycle.sql',
     'tests/seed.sql',
   ])
     db.exec(readFileSync(f, 'utf8'));
@@ -875,17 +876,20 @@ async function evolution(profile = 'main') {
   // Simulate a migrated 0006 channel. Existing secrets and routing ID stay unchanged.
   await expect(configure(e, 'demo0', 'u', p)).rejects.toThrow();
   const channel = uuid();
+  db.exec(`INSERT INTO evolution_servers(id,name,origin,status) VALUES('legacy','Anterior','https://evolution.example.com','approved');
+    INSERT INTO evolution_access(server,organization_id) VALUES('legacy','demo0');
+`);
   db.prepare(
-    "INSERT INTO channels(organization_id,id,provider,phone,origin,instance,credential,hook) VALUES('demo0',?,'evolution','evo:Loja',?,'Loja',?,?)",
+    "INSERT INTO channels(organization_id,id,provider,phone,origin,instance,credential,hook,server_id) VALUES('demo0',?,'evolution','evo:Loja',?,'Loja',?,?,'legacy')",
   ).run(
     channel,
     e.EVOLUTION_URL,
     await vault(e, 'demo0', 'wa:' + channel, p.key),
     await vault(e, 'demo0', 'hook:' + channel, uuid()),
   );
-  db.exec(`INSERT INTO evolution_servers(id,name,origin,status) VALUES('legacy','Anterior','https://evolution.example.com','legacy');
-    INSERT INTO evolution_access(server,organization_id) VALUES('legacy','demo0');
-    UPDATE channels SET server_id='legacy' WHERE provider='evolution';`);
+  db.exec(
+    "UPDATE evolution_servers SET status='legacy' WHERE id='legacy'; UPDATE channels SET version=1 WHERE server_id='legacy';",
+  );
   if (profile !== 'main')
     db.prepare("INSERT INTO assignments(organization_id,id,profile) VALUES('demo0',?,?)").run(
       channel,
@@ -1148,6 +1152,10 @@ test('Migração 0006 • canal principal, histórico, contacto, perfil e fila p
     "INSERT INTO channels(organization_id,id,phone,origin,provider,credential,hook,send_blocked) VALUES('demo0','old','evo:Old','https://wa.example.com','evolution','encrypted','callback',1)",
   );
   legacy.exec(readFileSync('migrations/0008_evolution_servers.sql', 'utf8'));
+  legacy.exec(readFileSync('migrations/0009_channel_lifecycle.sql', 'utf8'));
+  expect(legacy.prepare("SELECT webhook_link FROM channels WHERE id='old'").get()?.webhook_link).toBe(
+    'unknown',
+  );
   expect(
     legacy
       .prepare(
@@ -1325,12 +1333,8 @@ test.each([190, 131031, null])(
     expect(db.prepare("SELECT * FROM messages WHERE body='Nova entrada'").all()).toHaveLength(3);
     expect(send).toHaveBeenCalledTimes(2);
     expect(db.prepare('SELECT * FROM channels WHERE send_blocked=0').all()).toHaveLength(2);
-    await configure(e, 'demo0', 'u', { id: 'main', action: 'disable', version: 1 });
-    await receive(e, 'fake0', 'ignored', 'next', 'Demo', 'Desactivado', time);
-    expect(one("messages WHERE external='ignored'")).toBeUndefined();
-    await configure(e, 'demo0', 'u', { id: 'main', action: 'enable', version: 2, confirm: true });
-    expect(one("channels WHERE phone='fake0'").send_blocked).toBe(1);
-    await configure(e, 'demo0', 'u', { id: 'main', action: 'unblock', version: 3, confirm: true });
+    await expect(configure(e, 'demo0', 'u', { id: 'main', action: 'disable', version: 1 })).rejects.toThrow();
+    await configure(e, 'demo0', 'u', { id: 'main', action: 'unblock', version: 1, confirm: true });
     await consume(e, pending, provider);
     expect(provider.send).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledTimes(2);
@@ -1656,4 +1660,170 @@ test('03.2 • pergunta de seguimento recupera o horário completo e preserva co
   };
   expect(next.reply).toMatch(/sábado.*14h00/i);
   expect(next.reply).toMatch(/feriados.*confirmação/i);
+});
+
+const channelAction = (id: string, action: string, version = 1, data: object = {}) =>
+  configure(e, 'demo0', 'u', { id, action, version, ...data });
+async function extraMeta() {
+  e.MASTER_KEY = btoa('m'.repeat(32));
+  e.CHANNEL_ROUTES = JSON.stringify({ 123456: 'demo0', 987654: 'demo0' });
+  const p = { provider: 'meta', external: '123456', name: 'Recepção', profile: 'main', consent: true };
+  const channel = await configure(e, 'demo0', 'u', { ...p, action: 'add', key: 'test-only' });
+  return { id: String(channel.id), p };
+}
+
+test('Canais • Meta principal protegido e eliminação apenas local, explícita e administrativa', async () => {
+  const { id, p } = await extraMeta();
+  const mock = vi.fn();
+  vi.stubGlobal('fetch', mock);
+  try {
+    for (const action of ['edit', 'delete', 'disable', 'archive', 'enable'])
+      await expect(channelAction('main', action, 1, { ...p, confirm: true })).rejects.toThrow();
+    await channelAction(id, 'edit', 1, { ...p, name: 'Consultas' });
+    expect(one("channels WHERE phone='123456'").name).toBe('Consultas');
+    await expect(channelAction(id, 'delete', 2)).rejects.toThrow();
+    await expect(channelAction(id, 'delete', 1, { confirm: true })).rejects.toThrow();
+    db.exec("INSERT INTO memberships(organization_id,id,role) VALUES('demo1','u','admin')");
+    await expect(
+      configure(e, 'demo1', 'u', { id, action: 'delete', version: 2, confirm: true }),
+    ).rejects.toThrow();
+    db.exec("UPDATE memberships SET role='agent' WHERE organization_id='demo0' AND id='u'");
+    await expect(channelAction(id, 'delete', 2, { confirm: true })).rejects.toThrow();
+    expect(one("channels WHERE phone='123456'")).toBeDefined();
+    db.exec("UPDATE memberships SET role='admin' WHERE organization_id='demo0' AND id='u'");
+    await channelAction(id, 'delete', 2, { confirm: true });
+    expect(one("channels WHERE phone='123456'")).toBeUndefined();
+    expect(one("channels WHERE phone='fake1'")).toBeDefined();
+    expect(mock).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('Canais • desactivação reversível, arquivo conserva histórico e cancela respostas', async () => {
+  const { id } = await extraMeta();
+  const receiveText = (external: string) =>
+    receive(e, '123456', external, 'person', 'Ana', 'Olá', Math.floor(Date.now() / 1000));
+  await channelAction(id, 'disable');
+  await receiveText('off');
+  expect(one('messages')).toBeUndefined();
+  await channelAction(id, 'enable', 2, { confirm: true });
+  await receiveText('hello');
+  const conversation = one('conversations');
+  const job = String(one('pending_jobs').id);
+  await expect(channelAction(id, 'delete', 3, { confirm: true })).rejects.toThrow();
+  await channelAction(id, 'archive', 3, { confirm: true });
+  await receiveText('archived');
+  expect(one('pending_jobs').state).toBe('cancelled');
+  const provider = { send: vi.fn() };
+  await consume(e, job, provider);
+  expect(provider.send).not.toHaveBeenCalled();
+  expect(one('conversations')).toMatchObject({ id: conversation.id, preference: 'ai', channel: id });
+  expect(db.prepare('SELECT * FROM messages').all()).toHaveLength(1);
+  expect(one("channels WHERE phone='123456'").archived_at).toBeTruthy();
+  for (const action of ['enable', 'edit', 'delete'])
+    await expect(channelAction(id, action, 4, { confirm: true })).rejects.toThrow();
+  await configure(e, 'demo0', 'u', {
+    action: 'add',
+    provider: 'meta',
+    external: '987654',
+    key: 'new-key',
+    name: 'Novo',
+    profile: 'main',
+    consent: true,
+  });
+  expect(one("channels WHERE phone='987654'").id).not.toBe(id);
+});
+
+test('Canais • corrigir servidor e instância exige nova chave e autorização, sem alterar a Evolution', async () => {
+  const { calls } = mockServers();
+  try {
+    const first = await register('alpha'),
+      second = await register('beta');
+    for (const s of [first, second]) await registry({ id: s.id, action: 'approve', version: 1 });
+    const { id } = await configure(e, 'demo0', 'u', evoConfig(first.id, 'original'));
+    const channel = String(id);
+    const before = one("channels WHERE provider='evolution'");
+    const correction = {
+      ...evoConfig(second.id, 'replacement'),
+      action: 'edit',
+      id,
+      version: 1,
+      external: 'Nova',
+    };
+    await expect(configure(e, 'demo0', 'u', { ...correction, key: '' })).rejects.toMatchObject({
+      code: 'credentialRequired',
+    });
+    await expect(configure(e, 'demo0', 'u', { ...correction, server: uuid() })).rejects.toThrow();
+    await configure(e, 'demo0', 'u', correction);
+    const after = one("channels WHERE provider='evolution'");
+    expect(after).toMatchObject({
+      id,
+      server_id: second.id,
+      origin: 'https://beta.example.com',
+      instance: 'Nova',
+      version: 2,
+      state: 'unchecked',
+    });
+    expect(after.hook).not.toEqual(before.hook);
+    expect(await vault(e, 'demo0', 'wa:' + id, String(after.credential), true)).toBe('replacement');
+    expect(JSON.stringify(await channels(e, 'demo0'))).not.toContain('replacement');
+    await receive(e, String(after.phone), 'm', 'person', 'Demo', 'Olá', Math.floor(Date.now() / 1000));
+    await expect(
+      configure(e, 'demo0', 'u', { ...correction, version: 2, external: 'Outra' }),
+    ).rejects.toMatchObject({ code: 'channelUsed' });
+    await expect(channelAction(channel, 'delete', 2, { confirm: true })).rejects.toThrow();
+    await channelAction(channel, 'archive', 2, { confirm: true });
+    expect(calls).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('Canais • operação pendente e webhook vinculado impedem correcção e eliminação', async () => {
+  const { channel } = await evolution();
+  let finish!: (r: Response) => void;
+  const wait = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const mock = vi.fn(async () => wait);
+  vi.stubGlobal('fetch', mock);
+  try {
+    const inspection = channelAction(channel, 'inspect');
+    await vi.waitFor(() => expect(mock).toHaveBeenCalledOnce());
+    for (const action of ['edit', 'delete', 'archive'])
+      await expect(channelAction(channel, action, 1, { confirm: true })).rejects.toMatchObject({
+        code: 'channelBusy',
+      });
+    finish(Response.json({ url: e.BASE_URL + '/api/evolution/' + channel, enabled: false }));
+    expect(await inspection).toEqual({ webhook: 'bomclique' });
+    await expect(channelAction(channel, 'delete', 1, { confirm: true })).rejects.toMatchObject({
+      code: 'channelUsed',
+    });
+    await expect(
+      channelAction(channel, 'edit', 1, { ...evoConfig('legacy', 'new'), external: 'Outra', action: 'edit' }),
+    ).rejects.toMatchObject({ code: 'channelUsed' });
+    expect(mock).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('Canais • 404 identifica instância inexistente e eliminação não toca na sessão remota', async () => {
+  const { channel } = await evolution();
+  const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+    Response.json({ message: 'private-details' }, { status: 404 }),
+  );
+  vi.stubGlobal('fetch', fetchMock);
+  try {
+    await expect(channelAction(channel, 'check')).rejects.toMatchObject({ code: 'instanceMissing' });
+    expect(one("channels WHERE provider='evolution'").error).toBe('instanceMissing');
+    expect(JSON.stringify(await channels(e, 'demo0'))).not.toContain('private-details');
+    await channelAction(channel, 'delete', 1, { confirm: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1].method).toBe('GET');
+    expect(one("channels WHERE provider='evolution'")).toBeUndefined();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

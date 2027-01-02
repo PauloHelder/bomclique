@@ -71,7 +71,19 @@ const bytes = (s: string) =>
 export const hash = async (s: string) => b64(await crypto.subtle.digest('SHA-256', enc.encode(s)));
 export class Fault extends Error {
   constructor(
-    public code: 'quota' | 'config' | 'provider' | 'invalid' | 'conflict' | 'timeout' | 'busy' | 'permission',
+    public code:
+      | 'channelUsed'
+      | 'channelBusy'
+      | 'credentialRequired'
+      | 'instanceMissing'
+      | 'quota'
+      | 'config'
+      | 'provider'
+      | 'invalid'
+      | 'conflict'
+      | 'timeout'
+      | 'busy'
+      | 'permission',
   ) {
     super(code);
   }

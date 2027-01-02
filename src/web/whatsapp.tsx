@@ -118,6 +118,10 @@ type Row = {
   agent: string;
   profile: string;
   version: number;
+  archived_at: number | null;
+  webhook_link: 'none' | 'unknown' | 'linked';
+  used: number;
+  busy: number;
   enabled: number;
   send_blocked: number;
   checked: number;
@@ -156,6 +160,7 @@ const labels: Record<string, string> = {
   read: 'Lida',
   failed: 'Falhou',
   auth: 'Acesso recusado. Verifique a chave.',
+  instanceMissing: 'Instância Evolution inexistente (HTTP 404). Verifique o servidor e o nome da instância.',
   provider: 'Fornecedor indisponível',
   190: 'Token inválido ou expirado',
   131031: 'Conta WhatsApp Business restrita',
@@ -173,7 +178,12 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
     [error, fail] = useState(''),
     [info, tell] = useState(''),
     [qr, show] = useState('');
+  const [archived, viewArchive] = useState(false);
+  const [correcting, correct] = useState(false);
+  const visible = list?.rows.filter((r) => !!r.archived_at === archived);
   const row = list?.rows.find((r) => r.id === selected);
+  const protectedMain = row?.id === 'main';
+  const unused = !!row && !protectedMain && !row.used && !row.busy && row.webhook_link === 'none';
   const load = async () => set(await api<List>(base + 'channels'));
   useEffect(() => {
     load().catch((e) => fail(e.message));
@@ -193,6 +203,7 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
     }
   }, [qr]);
   function open(r?: Row) {
+    correct(false);
     setHook('unknown');
     editVersion.current = r?.version;
     choose(r?.id ?? 'new');
@@ -226,7 +237,8 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
         return;
       }
       if (res.qr) show(res.qr);
-      if (['add', 'edit', 'disable', 'enable', 'unblock'].includes(action)) close();
+      if (action === 'add') viewArchive(false);
+      if (['add', 'edit', 'disable', 'enable', 'unblock', 'archive', 'delete'].includes(action)) close();
       tell(res.state ? 'Acesso verificado · ' + labels[res.state] : 'Operação concluída.');
     } catch (e) {
       fail((e as Error).message);
@@ -253,12 +265,30 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
           Adicionar canal
         </Button>
       </div>
+      <div className="flex gap-2">
+        <Button
+          aria-pressed={!archived}
+          className={!archived ? 'primary' : 'outlineBtn'}
+          onClick={() => viewArchive(false)}
+        >
+          Canais
+        </Button>
+        <Button
+          aria-pressed={archived}
+          className={archived ? 'primary' : 'outlineBtn'}
+          onClick={() => viewArchive(true)}
+        >
+          Arquivados ({list?.rows.filter((r) => r.archived_at).length ?? 0})
+        </Button>
+      </div>
       {!selected && feedback}
-      {list?.rows.length === 0 && (
-        <section className="card">Adicione um canal para receber conversas no Omnichat.</section>
+      {visible?.length === 0 && (
+        <section className="card">
+          {archived ? 'Sem canais arquivados.' : 'Adicione um canal para receber conversas no Omnichat.'}
+        </section>
       )}
       <div className="grid gap-4 lg:grid-cols-2">
-        {list?.rows.map((r) => (
+        {visible?.map((r) => (
           <section key={r.id} className="card stack min-w-0">
             <div className="line">
               <span className="wa-icon">
@@ -266,13 +296,15 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
               </span>
               <h3 className="truncate">{r.name}</h3>
               <Badge active={!!r.enabled && !r.send_blocked && r.state === 'open'}>
-                {!r.enabled
-                  ? 'Desactivado'
-                  : r.send_blocked
-                    ? 'Só recepção'
-                    : r.provider === 'meta' && r.state === 'open'
-                      ? 'API acessível'
-                      : labels[r.state]}
+                {r.archived_at
+                  ? 'Arquivado'
+                  : !r.enabled
+                    ? 'Desactivado'
+                    : r.send_blocked
+                      ? 'Só recepção'
+                      : r.provider === 'meta' && r.state === 'open'
+                        ? 'API acessível'
+                        : labels[r.state]}
               </Badge>
             </div>
             <p className="break-all">
@@ -292,9 +324,13 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
               <p>Entrega · {labels[r.last_delivery] || 'Sem confirmação'}</p>
             </div>
             {r.error && <p className="error">{labels[r.error] || 'Verifique as credenciais'}</p>}
-            <Button className="outlineBtn" onClick={() => open(r)}>
-              Gerir canal
-            </Button>
+            {r.archived_at ? (
+              <p>Histórico disponível no Omnichat.</p>
+            ) : (
+              <Button className="outlineBtn" onClick={() => open(r)}>
+                {r.id === 'main' ? 'Diagnóstico do canal principal' : 'Gerir canal'}
+              </Button>
+            )}
           </section>
         ))}
       </div>
@@ -310,106 +346,130 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
           <form
             onSubmit={(ev) => {
               ev.preventDefault();
+              if (protectedMain || (selected !== 'new' && !row)) return;
               const data = Object.fromEntries(new FormData(ev.currentTarget));
               send(row ? 'edit' : 'add', {
                 ...data,
                 provider,
-                external: row?.instance || row?.phone || data.external || 'local',
+                external: data.external || row?.instance || row?.phone || 'local',
                 consent: data.consent === 'on',
               });
             }}
           >
             <fieldset disabled={busy}>
               {feedback}
-              {!row ? (
-                <label>
-                  Fornecedor
-                  <Select value={provider} onChange={(e) => pick(e.target.value)}>
-                    <option value="meta">Meta Cloud API</option>
-                    <option value="evolution">Evolution API</option>
-                    {local && <option value="fake">Simulador local</option>}
-                  </Select>
-                </label>
+              {protectedMain ? (
+                <p>O canal principal é gerido pela plataforma.</p>
               ) : (
-                <strong>{labels[provider]}</strong>
-              )}
-              <label>
-                Nome do canal
-                <Input name="name" required maxLength={80} defaultValue={row?.name} />
-              </label>
-              {provider !== 'fake' && (
                 <>
-                  {provider === 'evolution' &&
-                    (row ? (
-                      <p className="break-all">Servidor · {row.origin || 'Acesso revogado'}</p>
-                    ) : (
-                      <>
-                        <label>
-                          Servidor autorizado
-                          <Select name="server" required defaultValue="">
-                            <option disabled value="">
-                              Seleccione um servidor aprovado
-                            </option>
-                            {list.servers.map((s) => (
-                              <option key={s.id} value={s.id}>
-                                {s.name} · {s.origin}
-                              </option>
-                            ))}
-                          </Select>
-                        </label>
-                        {list.platformAdmin ? (
-                          <Button type="button" onClick={() => setManage(true)}>
-                            Cadastrar ou gerir servidores
-                          </Button>
-                        ) : (
-                          !list.servers.length && <p>Peça à plataforma para autorizar um servidor.</p>
-                        )}
-                      </>
-                    ))}
-                  <label>
-                    {provider === 'meta' ? 'ID do número' : 'Instância'}
-                    <Input
-                      required
-                      name="external"
-                      readOnly={!!row}
-                      defaultValue={row?.instance || row?.phone}
-                    />
-                  </label>
-                  <label>
-                    Número de apresentação
-                    <Input name="number" type="tel" defaultValue={row?.number} />
-                  </label>
-                  {row?.id !== 'main' && (
+                  {!row ? (
                     <label>
-                      {provider === 'meta' ? 'Token Meta' : 'Chave da instância'}
-                      <Input
-                        key={provider}
-                        type="password"
-                        autoComplete="new-password"
-                        name="key"
-                        placeholder={row ? 'Deixar em branco para manter' : 'Credencial de acesso'}
-                      />
+                      Fornecedor
+                      <Select value={provider} onChange={(e) => pick(e.target.value)}>
+                        <option value="meta">Meta Cloud API</option>
+                        <option value="evolution">Evolution API</option>
+                        {local && <option value="fake">Simulador local</option>}
+                      </Select>
                     </label>
+                  ) : (
+                    <strong>{labels[provider]}</strong>
                   )}
+                  <label>
+                    Nome do canal
+                    <Input name="name" required maxLength={80} defaultValue={row?.name} />
+                  </label>
+                  {provider !== 'fake' && (
+                    <>
+                      {provider === 'evolution' && row && unused && (
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={correcting}
+                            onChange={(ev) => correct(ev.target.checked)}
+                          />{' '}
+                          Corrigir servidor ou instância
+                        </label>
+                      )}
+                      {provider === 'evolution' &&
+                        (row && !correcting ? (
+                          <p className="break-all">Servidor · {row.origin || 'Acesso revogado'}</p>
+                        ) : (
+                          <>
+                            <label>
+                              Servidor autorizado
+                              <Select name="server" required defaultValue={row?.server_id ?? ''}>
+                                <option disabled value="">
+                                  Seleccione um servidor aprovado
+                                </option>
+                                {list.servers.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.name} · {s.origin}
+                                  </option>
+                                ))}
+                              </Select>
+                            </label>
+                            {list.platformAdmin ? (
+                              <Button type="button" onClick={() => setManage(true)}>
+                                Cadastrar ou gerir servidores
+                              </Button>
+                            ) : (
+                              !list.servers.length && <p>Peça à plataforma para autorizar um servidor.</p>
+                            )}
+                          </>
+                        ))}
+                      <label>
+                        {provider === 'meta' ? 'ID do número' : 'Instância'}
+                        <Input
+                          required
+                          name="external"
+                          readOnly={!!row && !correcting}
+                          defaultValue={row?.instance || row?.phone}
+                        />
+                      </label>
+                      <label>
+                        Número de apresentação
+                        <Input name="number" type="tel" defaultValue={row?.number} />
+                      </label>
+                      {row?.id !== 'main' && (
+                        <label>
+                          {provider === 'meta' ? 'Token Meta' : 'Chave da instância'}
+                          <Input
+                            key={provider + String(correcting)}
+                            required={correcting}
+                            type="password"
+                            autoComplete="new-password"
+                            name="key"
+                            placeholder={
+                              correcting
+                                ? 'Introduza novamente a chave'
+                                : row
+                                  ? 'Deixar em branco para manter'
+                                  : 'Credencial de acesso'
+                            }
+                          />
+                        </label>
+                      )}
+                    </>
+                  )}
+                  <label>
+                    Agente IA
+                    <Select name="profile" defaultValue={row?.profile ?? 'main'}>
+                      {list.profiles
+                        .filter((p) => p.active || p.id === 'main' || p.id === row?.profile)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                            {!p.active ? ' (inactivo)' : ''}
+                          </option>
+                        ))}
+                    </Select>
+                  </label>
+                  <label>
+                    <input required name="consent" type="checkbox" /> Confirmo que só responderei a contactos
+                    com consentimento.
+                  </label>
                 </>
               )}
-              <label>
-                Agente IA
-                <Select name="profile" defaultValue={row?.profile ?? 'main'}>
-                  {list.profiles
-                    .filter((p) => p.active || p.id === 'main' || p.id === row?.profile)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                        {!p.active ? ' (inactivo)' : ''}
-                      </option>
-                    ))}
-                </Select>
-              </label>
-              <label>
-                <input required name="consent" type="checkbox" /> Confirmo que só responderei a contactos com
-                consentimento.
-              </label>
               {row && (
                 <>
                   <h3>Diagnóstico</h3>
@@ -447,6 +507,11 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
                   <Button type="button" onClick={() => send('check')}>
                     Testar acesso
                   </Button>
+                  {provider === 'evolution' && !row.enabled && (
+                    <Button type="button" onClick={() => send('inspect')}>
+                      Verificar webhook
+                    </Button>
+                  )}
                   {provider === 'evolution' && !!row.enabled && (
                     <>
                       {list.createServers.includes(row.id) && (
@@ -490,18 +555,63 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
                       Simular recepção
                     </Button>
                   )}
-                  <Button
-                    type="button"
-                    onClick={() =>
-                      confirm(
-                        row.enabled
-                          ? 'Desactivar sem apagar histórico?'
-                          : 'Reactivar sem reenviar mensagens anteriores?',
-                      ) && send(row.enabled ? 'disable' : 'enable', { confirm: true })
-                    }
-                  >
-                    {row.enabled ? 'Desactivar canal' : 'Reactivar canal'}
-                  </Button>
+                  {!protectedMain && (
+                    <>
+                      <Button
+                        type="button"
+                        onClick={() =>
+                          confirm(
+                            row.enabled
+                              ? 'Desactivar sem apagar histórico?'
+                              : 'Reactivar sem reenviar mensagens anteriores?',
+                          ) && send(row.enabled ? 'disable' : 'enable', { confirm: true })
+                        }
+                      >
+                        {row.enabled ? 'Desactivar canal' : 'Reactivar canal'}
+                      </Button>
+                      <h3>Arquivo e eliminação</h3>
+                      <p>
+                        {row.busy
+                          ? 'Operação em curso.'
+                          : row.used
+                            ? 'O histórico fica no Omnichat. Para usar outro destino, arquive este canal e adicione outro.'
+                            : row.webhook_link !== 'none'
+                              ? 'Webhook vinculado ou por verificar. Verifique o vínculo antes de corrigir ou eliminar o canal.'
+                              : 'A eliminação definitiva está disponível apenas para canais sem utilização.'}
+                      </p>
+                      {row.provider === 'evolution' && (
+                        <p>Estas acções não alteram a instância nem a sessão na Evolution.</p>
+                      )}
+                      <Button
+                        type="button"
+                        disabled={!!row.busy}
+                        onClick={() =>
+                          confirm(
+                            'Arquivar ' +
+                              row.name +
+                              ' e interromper o atendimento? O histórico será preservado. O arquivo é permanente.',
+                          ) && send('archive', { confirm: true })
+                        }
+                      >
+                        Arquivar canal
+                      </Button>
+                      {unused && (
+                        <Button
+                          type="button"
+                          className="outlineBtn"
+                          onClick={() =>
+                            confirm(
+                              'Eliminar definitivamente o registo local de ' +
+                                row.name +
+                                '? Esta operação não pode ser desfeita.',
+                            ) && send('delete', { confirm: true })
+                          }
+                        >
+                          Eliminar definitivamente
+                        </Button>
+                      )}
+                    </>
+                  )}
                 </>
               )}
             </fieldset>
@@ -509,9 +619,11 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
               <Button type="button" disabled={busy} onClick={close}>
                 Fechar
               </Button>
-              <Button className="primary" disabled={busy}>
-                Guardar
-              </Button>
+              {!protectedMain && (
+                <Button className="primary" disabled={busy || !!row?.busy || (correcting && !unused)}>
+                  Guardar
+                </Button>
+              )}
             </footer>
           </form>
         </Offcanvas>

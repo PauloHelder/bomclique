@@ -32,7 +32,7 @@ export async function overview(e: Env, o: string, section: string, id?: string) 
       return {
         profiles: await profiles(),
         channels: await rows(
-          'SELECT c.id,c.name,a.profile FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND c.id=a.id WHERE c.organization_id=?',
+          'SELECT c.id,c.name,a.profile FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND c.id=a.id WHERE c.organization_id=? AND c.archived_at IS NULL',
         ),
       };
     case 'documents':
@@ -152,6 +152,13 @@ export async function mutate(e: Env, o: string, user: string, raw: unknown) {
     }
     case 'assign': {
       const { channel, id } = z.object({ channel: short, id: short }).parse(p);
+      if (
+        !(await q(
+          'SELECT 1 FROM channels WHERE organization_id=? AND id=? AND archived_at IS NULL',
+          channel,
+        ).first())
+      )
+        throw new Fault('permission');
       if (id !== 'main' && !(await agent(e, o, channel, id)).a.active) throw new Fault('invalid');
       await batch(e, [
         id === 'main'
@@ -161,10 +168,7 @@ export async function mutate(e: Env, o: string, user: string, raw: unknown) {
               channel,
               id,
             ),
-        q(
-          "UPDATE channels SET version=version+1 WHERE organization_id=? AND id=?",
-          channel,
-        ),
+        q('UPDATE channels SET version=version+1 WHERE organization_id=? AND id=?', channel),
         audit,
       ]);
       break;
