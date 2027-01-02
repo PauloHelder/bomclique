@@ -17,6 +17,7 @@ export const actions = [
 export const short = z.string().trim().min(1).max(100);
 export const profile = z.object({
   name: short,
+  businessName: z.string().trim().max(100).default(''),
   role: z.enum(['Vendedor', 'Atendimento', 'Agendamento', 'Personalizado']).default('Atendimento'),
   instructions: z.string().max(1500).default(''),
   objectives: z.string().max(500).default(''),
@@ -169,6 +170,7 @@ export class Chat implements LLMProvider {
         'Respeita a intenção, a etapa e o serviço em contexto. Não confundas uma pergunta com autorização para confirmar. ' +
         JSON.stringify({
           nome: a.name,
+          empresa: a.businessName,
           papel: a.role,
           personalidade: a.personality,
           tom: a.tone,

@@ -147,7 +147,7 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     await a(studio, { op: 'assign', channel: 'main', id: agent.id });
     expect(await a(studio, { op: 'preview', profile: agent.id, input: 'Saudações' })).toMatchObject({
       tool: 'social',
-      reply: expect.stringContaining('Saudações! Sou Lia, assistente virtual da empresa'),
+      reply: expect.stringContaining('Saudações! Sou Lia, assistente virtual.'),
       sources: [],
     });
     await a(studio, {

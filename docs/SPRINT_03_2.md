@@ -13,3 +13,9 @@ O Playground e os canais Meta e Evolution usam o mesmo motor. A simulação mant
 ## Limites
 
 O classificador recebe até cinco mensagens anteriores de 180 caracteres cada. No WhatsApp, lê apenas a conversa da organização nas últimas 24 horas. O estado do atendimento é recuperado por até sete dias de inactividade e fica associado à organização e ao perfil. Permanecem os limites de turnos e o orçamento diário de IA por organização.
+
+## Identidade comercial e horários
+
+Em **Perfis**, defina o nome do assistente e o nome comercial da empresa atendida em campos separados. Por exemplo, use «Lia» e «Clínica Bom Sorriso». Quando o nome comercial fica vazio, a apresentação omite a empresa. O nome da organização interna nunca é usado como substituto.
+
+No Playground, teste «Saudações, qual é o horário?» e depois «E nos feriados?». A apresentação aparece uma vez. Os horários em tabela são convertidos localmente em frases e revalidados contra as fontes, sem uma chamada adicional ao modelo. Se uma FAQ formatada mudar entre tentativas de envio, a fila bloqueia a resposta anterior.

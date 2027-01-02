@@ -134,7 +134,8 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
  AND (kind='human' OR EXISTS(SELECT 1 FROM runs r WHERE r.organization_id=? AND r.id=? AND r.reply IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM json_each(r.sources) src WHERE
  CASE WHEN json_extract(src.value,'$.doc')='FAQ' THEN NOT EXISTS(
- SELECT 1 FROM knowledge_items f WHERE f.organization_id=r.organization_id AND f.id=json_extract(src.value,'$.id') AND (coalesce(json_extract(src.value,'$.prefix'),'')||f.answer||coalesce(json_extract(src.value,'$.suffix'),''))=r.reply)
+ SELECT 1 FROM knowledge_items f WHERE f.organization_id=r.organization_id AND f.id=json_extract(src.value,'$.id') AND f.answer=coalesce(json_extract(src.value,'$.original'),f.answer)
+ AND (coalesce(json_extract(src.value,'$.prefix'),'')||coalesce(json_extract(src.value,'$.formatted'),f.answer)||coalesce(json_extract(src.value,'$.suffix'),''))=r.reply)
  ELSE NOT EXISTS(SELECT 1 FROM documents d WHERE d.organization_id=r.organization_id AND d.id=json_extract(src.value,'$.doc')
  AND d.version=json_extract(src.value,'$.version') AND d.visibility='agents' AND d.state='ready') END)))`,
         id,

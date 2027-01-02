@@ -8,6 +8,7 @@ type Profile = Row & {
   role: string;
   instructions: string;
   tone: string;
+  businessName: string;
   personality: string;
   objectives: string;
   tools: string[];
@@ -208,7 +209,7 @@ export function Studio({ org, run, local, section }: Context & { section: string
           {history.map(({ input, result: r }, i) => (
             <div key={i}>
               <strong>{input}</strong>
-              <p>{r.reply}</p>
+              <p style={{ whiteSpace: 'pre-wrap' }}>{r.reply}</p>
               <small>
                 {r.tool === 'social'
                   ? 'Conversa'
@@ -275,7 +276,8 @@ export function Studio({ org, run, local, section }: Context & { section: string
           })
         }
       >
-        {field('name', 'Nome', a?.name)}
+        {field('name', 'Nome do assistente', a?.name)}
+        {field('businessName', 'Nome comercial da empresa atendida', a?.businessName, 'text', false)}
         <label>
           Papel
           <Select name="role" defaultValue={a?.role}>
