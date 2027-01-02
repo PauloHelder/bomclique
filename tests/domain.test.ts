@@ -44,6 +44,7 @@ beforeEach(() => {
     'migrations/0005_live_inbox.sql',
     'migrations/0006_channels.sql',
     'migrations/0007_send_block.sql',
+    'migrations/0008_evolution_servers.sql',
     'tests/seed.sql',
   ])
     db.exec(readFileSync(f, 'utf8'));
@@ -857,8 +858,25 @@ async function evolution(profile = 'main') {
     consent: true,
   };
   await expect(configure(e, 'demo1', 'u', p)).rejects.toThrow();
-  const result = await configure(e, 'demo0', 'u', p);
-  const channel = String(result.id);
+  // Simulate a migrated 0006 channel. Existing secrets and routing ID stay unchanged.
+  await expect(configure(e, 'demo0', 'u', p)).rejects.toThrow();
+  const channel = uuid();
+  db.prepare(
+    "INSERT INTO channels(organization_id,id,provider,phone,origin,instance,credential,hook) VALUES('demo0',?,'evolution','evo:Loja',?,'Loja',?,?)",
+  ).run(
+    channel,
+    e.EVOLUTION_URL,
+    await vault(e, 'demo0', 'wa:' + channel, p.key),
+    await vault(e, 'demo0', 'hook:' + channel, uuid()),
+  );
+  db.exec(`INSERT INTO evolution_servers(id,name,origin,status) VALUES('legacy','Anterior','https://evolution.example.com','legacy');
+    INSERT INTO evolution_access(server,organization_id) VALUES('legacy','demo0');
+    UPDATE channels SET server_id='legacy' WHERE provider='evolution';`);
+  if (profile !== 'main')
+    db.prepare("INSERT INTO assignments(organization_id,id,profile) VALUES('demo0',?,?)").run(
+      channel,
+      profile,
+    );
   const row = one("channels WHERE provider='evolution'");
   expect(row.credential).not.toContain(p.key);
   const secret = await vault(e, 'demo0', 'hook:' + channel, String(row.hook), true);
@@ -1112,6 +1130,24 @@ test('Migração 0006 • canal principal, histórico, contacto, perfil e fila p
     "UPDATE channels SET enabled=0,error='131031' WHERE organization_id='demo1'; INSERT INTO channels(organization_id,id,phone,enabled) VALUES('demo1','off','inactive',0)",
   );
   legacy.exec(readFileSync('migrations/0007_send_block.sql', 'utf8'));
+  legacy.exec(
+    "INSERT INTO channels(organization_id,id,phone,origin,provider,credential,hook,send_blocked) VALUES('demo0','old','evo:Old','https://wa.example.com','evolution','encrypted','callback',1)",
+  );
+  legacy.exec(readFileSync('migrations/0008_evolution_servers.sql', 'utf8'));
+  expect(
+    legacy
+      .prepare(
+        "SELECT c.*,s.status FROM channels c JOIN evolution_servers s ON s.id=c.server_id JOIN evolution_access a ON a.server=s.id AND a.organization_id=c.organization_id WHERE c.id='old'",
+      )
+      .get(),
+  ).toMatchObject({
+    instance: 'Old',
+    phone: 'evo:Old',
+    credential: 'encrypted',
+    hook: 'callback',
+    send_blocked: 1,
+    status: 'legacy',
+  });
   expect(legacy.prepare("SELECT * FROM channels WHERE phone='fake1'").get()).toMatchObject({
     enabled: 1,
     send_blocked: 1,
@@ -1289,14 +1325,16 @@ test.each([190, 131031, null])(
 
 test('Evolution • destino ocupado durante a confirmação de uma instância impede escrita', async () => {
   const { channel } = await evolution();
-  const mock = vi.fn()
+  const mock = vi
+    .fn()
     .mockResolvedValueOnce(Response.json(null))
     .mockResolvedValueOnce(Response.json({ instance: { instanceName: 'Loja', state: 'open' } }))
     .mockResolvedValueOnce(Response.json({ url: 'https://third.example', enabled: false }));
   vi.stubGlobal('fetch', mock);
   try {
-    expect(await configure(e, 'demo0', 'u', { action: 'subscribe', id: channel, version: 1 }))
-      .toEqual({ webhook: 'occupied' });
+    expect(await configure(e, 'demo0', 'u', { action: 'subscribe', id: channel, version: 1 })).toEqual({
+      webhook: 'occupied',
+    });
     expect(mock.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'GET']);
   } finally {
     vi.unstubAllGlobals();
@@ -1319,4 +1357,213 @@ test('Bloqueio de canal • trava envio humano e não reabre uma entrega incerta
   db.exec("UPDATE conversations SET transport='unknown'");
   await configure(e, 'demo0', 'u', { action: 'unblock', id: 'main', version: 1, confirm: true });
   expect(one('conversations')).toMatchObject({ transport: 'unknown', preference: 'human' });
+});
+
+import { listServers, manageServer, resolvePublic } from '../src/server/servers';
+import { providerFor } from '../src/server/providers';
+import type { Channel } from '../src/server/core';
+
+function mockServers() {
+  e.PLATFORM_ADMIN_IDS = 'u';
+  e.AI = {
+    run: async () => ({ response: { tool: 'search_knowledge', query: 'horário', service: '', quantity: 1 } }),
+  } as unknown as Ai;
+  e.MODE = 'staging';
+  e.MASTER_KEY = btoa('s'.repeat(32));
+  const dns = { ip: '93.184.216.34', ipv6: '' };
+  const calls: { origin: string; key: string | null; path: string }[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string, init: RequestInit) => {
+      const url = new URL(input);
+      const key = new Headers(init.headers).get('apikey');
+      if (url.hostname === 'cloudflare-dns.com') {
+        expect(key).toBeNull();
+        const type = Number(url.searchParams.get('type'));
+        const data = type === 1 ? dns.ip : dns.ipv6;
+        return Response.json({ Status: 0, Answer: data ? [{ type, data }] : [] });
+      }
+      calls.push({ origin: url.origin, key, path: url.pathname });
+      expect(init.redirect).toBe('manual');
+      if (url.pathname.startsWith('/message/sendText/')) return Response.json({ key: { id: 'same-out' } });
+      return Response.json({ instance: { instanceName: 'Loja', state: 'open' } });
+    }),
+  );
+  return { dns, calls };
+}
+const registry = (data: object) => manageServer(e, 'demo0', 'u', data);
+test('DNS • rejeita 302 mesmo com uma resposta DNS válida no corpo', async () => {
+  const fetchDns = vi.fn(async (url: string, init: RequestInit) => {
+    const type = Number(new URL(url).searchParams.get('type'));
+    const data = type === 1 ? '93.184.216.34' : '2606:4700:4700::1111';
+    return Response.json(
+      { Status: 0, Answer: [{ type, data }] },
+      {
+        status: type === 1 ? 302 : 200,
+        headers: { Location: 'https://redirect.example/dns-query' },
+      },
+    );
+  });
+  vi.stubGlobal('fetch', fetchDns);
+  try {
+    await expect(resolvePublic('https://alpha.example.com')).rejects.toMatchObject({ code: 'provider' });
+    expect(fetchDns).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetchDns.mock.calls) {
+      expect(new URL(url).origin).toBe('https://cloudflare-dns.com');
+      expect(init.redirect).toBe('manual');
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+const register = (name: string) =>
+  registry({ action: 'add', name, origin: 'https://' + name + '.example.com', grants: ['demo0'] });
+const evoConfig = (server: string, key: string) => ({
+  action: 'add',
+  provider: 'evolution',
+  server,
+  key,
+  external: 'Loja',
+  profile: 'main',
+  name: 'Loja',
+  consent: true,
+});
+
+test('03.1 • aprovação separada, permissões da plataforma e revogação', async () => {
+  const { calls } = mockServers();
+  try {
+    await expect(manageServer(e, 'demo0', 'owner', { action: 'add' })).rejects.toThrow();
+    const { id } = await register('alpha');
+    expect((await listServers(e, 'demo1', 'other')).servers).toEqual([]);
+    expect((await listServers(e, 'demo0', 'other')).organizations).toEqual([]);
+    await expect(configure(e, 'demo0', 'u', evoConfig(id, 'fake-key'))).rejects.toThrow();
+    await registry({ id, action: 'approve', version: 1 });
+    await expect(configure(e, 'demo1', 'u', evoConfig(id, 'fake-key'))).rejects.toThrow();
+    await registry({
+      id,
+      action: 'edit',
+      name: 'Novo',
+      origin: 'https://alpha.example.com',
+      grants: ['demo1'],
+      version: 2,
+    });
+    expect((await listServers(e, 'demo0', 'other')).servers).toEqual([]);
+    await expect(registry({ action: 'approve', id, version: 2 })).rejects.toThrow();
+    await registry({ action: 'delete', id, version: 3 });
+    expect((await listServers(e, 'demo0', 'u')).servers).toEqual([]);
+    expect(calls).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('03.1 • duas instâncias Loja no mesmo tenant, destinos e chaves independentes', async () => {
+  const { calls, dns } = mockServers();
+  try {
+    for (const name of ['alpha', 'beta']) {
+      const { id: server } = await register(name);
+      await registry({ action: 'approve', id: server, version: 1 });
+      const { id: channel } = await configure(e, 'demo0', 'u', evoConfig(server, 'key-' + name));
+      await configure(e, 'demo0', 'u', { action: 'check', version: 1, id: channel });
+      const c = one("channels WHERE id='" + channel + "'") as unknown as Channel;
+      expect(c.credential).not.toContain('key-');
+      await receive(
+        e,
+        c.phone,
+        'same-in',
+        '244911111111',
+        'Demo',
+        'Qual é o horário?',
+        Math.floor(Date.now() / 1000),
+      );
+      await consume(e, String(one('pending_jobs ORDER BY rowid DESC').id));
+      await expect(registry({ action: 'delete', id: server, version: 2 })).rejects.toThrow();
+      await expect(
+        registry({
+          action: 'edit',
+          id: server,
+          version: 2,
+          name: 'Swap',
+          origin: 'https://else.example.com',
+          grants: ['demo0'],
+        }),
+      ).rejects.toThrow();
+    }
+    expect(calls.map((c) => [c.origin, c.key])).toEqual(
+      ['alpha', 'alpha', 'beta', 'beta'].map((n) => ['https://' + n + '.example.com', 'key-' + n]),
+    );
+    expect(db.prepare("SELECT * FROM messages WHERE status='accepted'").all()).toHaveLength(2);
+    expect(JSON.stringify(await channels(e, 'demo0'))).not.toContain('key-');
+    const c = one("channels WHERE instance='Loja'") as unknown as Channel;
+    await expect(configure(e, 'demo0', 'u', evoConfig(c.server_id!, 'replacement'))).rejects.toThrow();
+    await configure(e, 'demo0', 'u', { ...evoConfig(c.server_id!, 'another'), external: 'Oficina' });
+    const sibling = one("channels WHERE instance='Oficina'") as unknown as Channel;
+    expect(sibling.server_id).toBe(c.server_id);
+    await expect(vault(e, 'demo0', 'wa:' + sibling.id, c.credential!, true)).rejects.toThrow();
+    const secret = await vault(e, 'demo0', 'hook:' + c.id, c.hook!, true);
+    const other = one("channels WHERE instance='Loja' AND id!='" + c.id + "'") as unknown as Channel;
+    expect(
+      await evolutionWebhook(
+        e,
+        new Request('https://app.example.com', {
+          method: 'POST',
+          headers: { 'x-bomclique-secret': secret },
+          body: JSON.stringify({ instance: 'Loja', event: 'connection.update', data: { state: 'close' } }),
+        }),
+        other.id,
+      ),
+    ).toBe(403);
+    const api = await providerFor(e, c);
+    dns.ip = '127.0.0.1';
+    await expect(api.connection()).rejects.toThrow();
+    dns.ip = '8.8.8.8';
+    await expect(api.connection()).rejects.toThrow();
+    dns.ip = '93.184.216.34';
+    await registry({ id: c.server_id, action: 'disable', version: 2 });
+    await expect(api.connection()).rejects.toThrow();
+    await expect(providerFor(e, c)).rejects.toThrow();
+    expect(calls).toHaveLength(4);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('03.1 • rejeita URL arbitrária e respostas DNS privadas ou mistas', async () => {
+  const { dns, calls } = mockServers();
+  try {
+    for (const origin of [
+      'http://host.example',
+      'https://localhost',
+      'https://127.0.0.1',
+      'https://[::1]',
+      'https://host.example:8443',
+      'https://user@host.example',
+      'https://host.example/path',
+      'https://host.example?key=1',
+    ])
+      await expect(
+        registry({ action: 'add', origin, name: 'Inválido', grants: ['demo0'] }),
+      ).rejects.toThrow();
+    for (const ip of [
+      '10.1.1.1',
+      '169.254.169.254',
+      '192.168.1.1',
+      '172.16.1.1',
+      '100.64.0.1',
+      '0.0.0.0',
+      '',
+    ]) {
+      dns.ip = ip;
+      await expect(resolvePublic('https://host.example')).rejects.toThrow();
+    }
+    dns.ip = '8.8.8.8';
+    for (const ip of ['::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '2002:7f00:1::']) {
+      dns.ipv6 = ip;
+      await expect(resolvePublic('https://host.example')).rejects.toThrow();
+    }
+    expect(calls).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

@@ -1,4 +1,5 @@
-﻿import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Servers } from './servers';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { MessageCircle, Send, Smile } from 'lucide-react';
 import { api, Button, Input } from './ui';
 import { Badge, Select, Offcanvas } from './components/ui/patterns';
@@ -109,6 +110,9 @@ type Row = {
   name: string;
   number: string;
   phone: string;
+  instance?: string;
+  origin?: string;
+  server_id?: string;
   provider: string;
   state: string;
   agent: string;
@@ -126,8 +130,9 @@ type Row = {
 type List = {
   rows: Row[];
   profiles: { id: string; name: string; active: number }[];
-  origin?: string;
-  canCreate: boolean;
+  platformAdmin: boolean;
+  servers: { id: string; name: string; origin: string }[];
+  createServers: string[];
 };
 const labels: Record<string, string> = {
   meta: 'Meta Cloud API',
@@ -162,6 +167,7 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
     [selected, choose] = useState(''),
     [provider, pick] = useState('meta');
   const [hook, setHook] = useState('unknown');
+  const [manage, setManage] = useState(false);
   const editVersion = useRef<number | undefined>(undefined);
   const [busy, lock] = useState(false),
     [error, fail] = useState(''),
@@ -270,8 +276,13 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
               </Badge>
             </div>
             <p className="break-all">
-              {labels[r.provider]} · {r.number || r.phone.replace(/^evo:/, '')}
+              {labels[r.provider]} · {r.number || r.instance || r.phone}
             </p>
+            {r.instance && (
+              <p className="break-all">
+                {r.origin} · {r.instance}
+              </p>
+            )}
             <strong>Agente · {r.agent}</strong>
             <div>
               <p>Verificação · {date(r.checked)}</p>
@@ -287,6 +298,13 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
           </section>
         ))}
       </div>
+      {manage && list?.platformAdmin && (
+        <Offcanvas title="Gestão de servidores" close={() => setManage(false)}>
+          <div className="overflow-auto p-4">
+            <Servers base={base} onChange={load} />
+          </div>
+        </Offcanvas>
+      )}
       {selected && list && (
         <Offcanvas title={row?.name ?? 'Adicionar canal'} close={close} locked={busy}>
           <form
@@ -296,7 +314,7 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
               send(row ? 'edit' : 'add', {
                 ...data,
                 provider,
-                external: row?.phone.replace(/^evo:/, '') || data.external || 'local',
+                external: row?.instance || row?.phone || data.external || 'local',
                 consent: data.consent === 'on',
               });
             }}
@@ -321,16 +339,40 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
               </label>
               {provider !== 'fake' && (
                 <>
-                  {provider === 'evolution' && (
-                    <p>Servidor autorizado · {list.origin || 'Por configurar pela plataforma'}</p>
-                  )}
+                  {provider === 'evolution' &&
+                    (row ? (
+                      <p className="break-all">Servidor · {row.origin || 'Acesso revogado'}</p>
+                    ) : (
+                      <>
+                        <label>
+                          Servidor autorizado
+                          <Select name="server" required defaultValue="">
+                            <option disabled value="">
+                              Seleccione um servidor aprovado
+                            </option>
+                            {list.servers.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name} · {s.origin}
+                              </option>
+                            ))}
+                          </Select>
+                        </label>
+                        {list.platformAdmin ? (
+                          <Button type="button" onClick={() => setManage(true)}>
+                            Cadastrar ou gerir servidores
+                          </Button>
+                        ) : (
+                          !list.servers.length && <p>Peça à plataforma para autorizar um servidor.</p>
+                        )}
+                      </>
+                    ))}
                   <label>
                     {provider === 'meta' ? 'ID do número' : 'Instância'}
                     <Input
                       required
                       name="external"
                       readOnly={!!row}
-                      defaultValue={row?.phone.replace(/^evo:/, '')}
+                      defaultValue={row?.instance || row?.phone}
                     />
                   </label>
                   <label>
@@ -407,7 +449,7 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
                   </Button>
                   {provider === 'evolution' && !!row.enabled && (
                     <>
-                      {list.canCreate && (
+                      {list.createServers.includes(row.id) && (
                         <Button
                           type="button"
                           onClick={() =>

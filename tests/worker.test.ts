@@ -177,6 +177,13 @@ test.skipIf(process.env.WORKER_TEST !== '1')(
     await a(path + 'member', { email: other.email, role: 'agent' });
     await b(path + 'channels', { action: 'disable', id: 'main', version: 1 }, 403);
     await b(path + 'channels', undefined, 403);
+    await b(path + 'servers', undefined, 403);
+    expect(await a(path + 'servers')).toMatchObject({ admin: false, organizations: [], servers: [] });
+    await a(
+      path + 'servers',
+      { action: 'add', name: 'Sem acesso', origin: 'https://wa.example.com', grants: [id] },
+      409,
+    );
     expect(await a(path + 'channel-list')).toMatchObject([{ id: 'main' }]);
     expect(await a(path + 'channels')).toMatchObject({ rows: [{ id: 'main' }] });
     const second = await a<{ id: string }>(path + 'channels', {

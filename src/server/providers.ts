@@ -1,5 +1,6 @@
 import { Fault, vault } from './intelligence';
-import { authorized, uuid, type Channel, type Env } from './core';
+import { httpsOrigin, resolvePublic } from './servers';
+import { serverGrant, authorized, uuid, type Channel, type Env } from './core';
 import { z } from 'zod';
 export type SendFailure = {
   category: 'permanent' | 'transient' | 'unknown';
@@ -207,27 +208,35 @@ const statuses: Record<string, string> = {
 };
 const jid = z.string().regex(/^\d{6,15}@s\.whatsapp\.net$/);
 export function evolutionOrigin(e: Env) {
-  const origin = e.EVOLUTION_URL || '';
-  // One exact platform-controlled DNS name, no ports, literals, paths or userinfo.
-  if (
-    !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(origin) ||
-    /\.(local|internal|localhost|lan|home|arpa)$/.test(origin) ||
-    new URL(origin).origin !== origin
-  )
-    throw new Fault('config');
-  return origin;
+  return httpsOrigin(e.EVOLUTION_URL || '');
 }
 export class EvolutionWhatsAppProvider implements WhatsAppProvider {
   constructor(
     private e: Env,
     private instance: string,
     private key: string,
+    private channel?: Channel,
   ) {
     if (!/^[a-zA-Z0-9_-]{1,80}$/.test(instance)) throw new Fault('invalid');
   }
   private async request(path: string, body?: object, key = this.key) {
     if (!key) throw new Fault('config');
-    const r = await fetch(evolutionOrigin(this.e) + path, {
+    const c = this.channel;
+    let origin: string;
+    if (c?.server_id) {
+      origin = httpsOrigin(c.origin || '');
+      const grant = await serverGrant(this.e, c);
+      if (grant?.status === 'approved') {
+        // The deployed Worker also rejects private DNS targets at connection time.
+        // Local emulation does not guarantee this protection against rebinding.
+        if (this.e.MODE === 'local') throw new Fault('config');
+        const addresses = await resolvePublic(origin);
+        if (addresses !== grant.addresses) throw new Fault('config');
+        const current = await serverGrant(this.e, c);
+        if (current?.status !== 'approved' || current.addresses !== addresses) throw new Fault('permission');
+      } else if (grant?.status !== 'legacy' || !(await authorized(this.e, c))) throw new Fault('permission');
+    } else origin = evolutionOrigin(this.e);
+    const r = await fetch(origin + path, {
       method: body ? 'POST' : 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(10000),
@@ -242,7 +251,8 @@ export class EvolutionWhatsAppProvider implements WhatsAppProvider {
     return r.data;
   }
   async create() {
-    if (!this.e.EVOLUTION_CREATE_KEY) throw new Fault('config');
+    if (!this.e.EVOLUTION_CREATE_KEY || (this.channel && this.channel.origin !== this.e.EVOLUTION_URL))
+      throw new Fault('config');
     await this.checked(
       '/instance/create',
       {
@@ -369,12 +379,12 @@ export class EvolutionWhatsAppProvider implements WhatsAppProvider {
   }
 }
 export async function providerFor(e: Env, c: Channel): Promise<WhatsAppProvider> {
-  if (!authorized(e, c)) throw new Fault('permission');
+  if (!(await authorized(e, c))) throw new Fault('permission');
   if (c.provider === 'fake' || (e.MODE === 'local' && c.id === 'main')) return new FakeWhatsAppProvider();
   if (c.id === 'main') return new MetaWhatsAppProvider(e);
   if (!c.credential) throw new Fault('config');
   const key = await vault(e, c.organization_id, 'wa:' + c.id, c.credential, true);
   return c.provider === 'evolution'
-    ? new EvolutionWhatsAppProvider(e, c.phone.slice(4), key)
+    ? new EvolutionWhatsAppProvider(e, c.instance ?? c.phone.slice(4), key, c)
     : new MetaWhatsAppProvider({ ...e, META_TOKEN: key, TEST_PHONE_ID: c.phone });
 }

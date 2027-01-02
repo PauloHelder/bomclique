@@ -2,6 +2,7 @@ import {notifyInbox} from './live'
 export interface Env {
   HUB?: DurableObjectNamespace;
   VECTOR?: VectorizeIndex;
+  PLATFORM_ADMIN_IDS?: string;
   EVOLUTION_URL?: string;
   CHANNEL_ROUTES?: string;
   EVOLUTION_CREATE_KEY?: string;
@@ -58,9 +59,21 @@ export async function publish(e: Env, org: string, id: string) {
 }
 export type Channel = {
   organization_id:string; id:string; phone:string; provider:'meta'|'evolution'|'fake';
+  server_id:string|null; instance:string|null;
   enabled:number; send_blocked:number; version:number; credential:string|null; hook:string|null; origin:string|null; state:string;
 };
-export function authorized(e:Env,c:Pick<Channel,'organization_id'|'id'|'phone'|'provider'|'origin'>) {
+type Route=Pick<Channel,'organization_id'|'id'|'phone'|'provider'|'origin'|'server_id'>;
+export async function serverGrant(e:Env,c:Route){
+  return query(e,c.organization_id)(`SELECT s.status,s.addresses FROM evolution_servers s
+    JOIN evolution_access a ON a.server=s.id WHERE a.organization_id=? AND s.id=? AND s.origin=?`,
+    c.server_id,c.origin).first<{status:string;addresses:string|null}>();
+}
+export async function authorized(e:Env,c:Route) {
+  if(c.provider==='evolution' && c.server_id){
+    const grant=await serverGrant(e,c);
+    if(grant?.status==='approved')return true;
+    if(grant?.status!=='legacy')return false;
+  }
   if(c.id==='main') return e.MODE==='local' || (c.organization_id===e.TEST_ORG && c.phone===e.TEST_PHONE_ID);
   if(c.provider==='fake') return e.MODE==='local';
   if(c.phone===e.TEST_PHONE_ID || (c.provider==='evolution' && c.origin!==e.EVOLUTION_URL)) return false;
@@ -70,7 +83,7 @@ export function authorized(e:Env,c:Pick<Channel,'organization_id'|'id'|'phone'|'
 export const scoped = (c:Channel,id:string) => c.id==='main'?id:JSON.stringify([c.provider,c.id,id]);
 async function route(e:Env,phone:string){
   const c=await e.DB.prepare('SELECT * FROM channels WHERE phone=?').bind(phone).first<Channel>();
-  return c && authorized(e,c) ? c : null;
+  return c && await authorized(e,c) ? c : null;
 }
 export async function receive(e: Env, phone: string, external: string, from: string, name: string, body: string | null, time: number) {
   const channel=await route(e,phone);

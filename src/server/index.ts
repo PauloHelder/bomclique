@@ -1,3 +1,4 @@
+import {listServers,manageServer} from './servers';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { auth } from './auth';
@@ -138,7 +139,8 @@ app.get('/api/o/:org/:op', async c => {
   const cursor = z.coerce.number().int().positive().safe().parse(p.cursor || Number.MAX_SAFE_INTEGER);
   switch (op) {
     case 'channel-list':return c.json((await q('SELECT id,name FROM channels WHERE organization_id=? ORDER BY name').all()).results);
-    case 'channels':return c.json(await channels(c.env,o));
+    case 'servers':return c.json(await listServers(c.env,o,c.get('user')));
+    case 'channels':return c.json(await channels(c.env,o,c.get('user')));
     case 'dashboard':
       return c.json(await q(`SELECT count(*) total,coalesce(sum(mode='ai'),0) ai,coalesce(sum(mode='human'),0) human,coalesce(sum(mode='closed'),0) closed,
  (SELECT count(*) FROM conversations WHERE organization_id=?1 AND transport IS NOT NULL) issues FROM conversations WHERE organization_id=?1`).first());
@@ -181,6 +183,7 @@ app.post('/api/o/:org/:op', async c => {
     actor = c.get('user');
   const audit = q("INSERT INTO audit_logs(organization_id,id,action,actor) VALUES(?,?,?,?)", uuid(), op, actor);
   switch (op) {
+    case 'servers':return c.json(await manageServer(e,o,actor,p));
     case 'channels':{
       if(!['owner','admin'].includes(c.get('role')))throw new Fault('permission');
       return c.json(await configure(e,o,actor,p));
