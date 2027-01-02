@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { auth } from './auth';
 import { query, uuid, batch, receive, publish, takeover, words, type Env } from './core';
 import { consume, reconcile } from './jobs';
-import { webhook } from './webhook';
+import {channels,configure} from './channels';
+import { evolutionWebhook, webhook } from './webhook';
 import {mutate,overview} from './studio';
 import {callback} from './calendar';
 import {Fault} from './intelligence';
@@ -47,7 +48,7 @@ app.use('*', async (c, next) => {
   })).success) return c.json({
     error: 'Tente mais tarde.'
   }, 429);
-  if (c.req.method !== 'GET' && c.req.path !== '/api/webhook' && c.req.header('Origin') !== c.env.BASE_URL) return c.json({
+  if (c.req.method !== 'GET' && c.req.path !== '/api/webhook' && !/^\/api\/evolution\/[a-f0-9-]+$/.test(c.req.path) && c.req.header('Origin') !== c.env.BASE_URL) return c.json({
     error: 'Origem inválida.'
   }, 403);
   await next();
@@ -65,6 +66,7 @@ app.get('/api/webhook', c => {
   const p = c.req.query();
   return c.env.VERIFY_TOKEN && p['hub.mode'] === 'subscribe' && p['hub.verify_token'] === c.env.VERIFY_TOKEN && p['hub.challenge'] ? c.text(p['hub.challenge']) : c.text('Forbidden', 403);
 });
+app.post('/api/evolution/:id',async c=>new Response(null,{status:await evolutionWebhook(c.env,c.req.raw,c.req.param('id'))}));
 app.post('/api/webhook', async c => new Response(null, {
   status: await webhook(c.env, c.req.raw)
 }));
@@ -108,7 +110,7 @@ app.use('/api/o/:org/*', async (c, next) => {
   const member = await query(c.env, o)("SELECT role FROM memberships WHERE organization_id=? AND id=?", c.get('user')).first<{
     role: string;
   }>();
-  if (!member || member.role === 'agent' && !['dashboard', 'chats', 'history', 'mode', 'send', 'details','context','live','read','chat','resume'].includes(c.req.path.split('/').pop()!)) return c.json({
+  if (!member || member.role === 'agent' && !['channel-list','dashboard', 'chats', 'history', 'mode', 'send', 'details','context','live','read','chat','resume'].includes(c.req.path.split('/').pop()!)) return c.json({
     error: 'Sem permissão.'
   }, 403);
   c.set('org', o);
@@ -135,6 +137,8 @@ app.get('/api/o/:org/:op', async c => {
     p = c.req.query();
   const cursor = z.coerce.number().int().positive().safe().parse(p.cursor || Number.MAX_SAFE_INTEGER);
   switch (op) {
+    case 'channel-list':return c.json((await q('SELECT id,name FROM channels WHERE organization_id=? ORDER BY name').all()).results);
+    case 'channels':return c.json(await channels(c.env,o));
     case 'dashboard':
       return c.json(await q(`SELECT count(*) total,coalesce(sum(mode='ai'),0) ai,coalesce(sum(mode='human'),0) human,coalesce(sum(mode='closed'),0) closed,
  (SELECT count(*) FROM conversations WHERE organization_id=?1 AND transport IS NOT NULL) issues FROM conversations WHERE organization_id=?1`).first());
@@ -142,26 +146,26 @@ app.get('/api/o/:org/:op', async c => {
       return c.json({
         agent: await q("SELECT * FROM agents WHERE organization_id=?").first(),
         faq: (await q("SELECT * FROM knowledge_items WHERE organization_id=? LIMIT 50").all()).results,
-        channel: await q("SELECT phone FROM channels WHERE organization_id=?").first()
+        channel: await q("SELECT phone FROM channels WHERE organization_id=? AND id='main' AND enabled=1").first()
       });
     case 'chat':
-      return c.json(await q("SELECT v.*,t.name FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND v.id=?",name.parse(p.id)).first())
+      return c.json(await q("SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,t.name FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND v.id=?",name.parse(p.id)).first())
     case 'chats':
       {
         const filter = z.enum(['ai', 'human', 'closed', '']).parse(p.mode || '');
-        return c.json((await q(`SELECT v.*,t.name,v.updated*1000000+v.rowid AS cursor,
+        return c.json((await q(`SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,t.name,v.updated*1000000+v.rowid AS cursor,
  (SELECT body FROM messages WHERE organization_id=v.organization_id AND conversation=v.id ORDER BY created DESC,rowid DESC LIMIT 1) snippet
- FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND t.name LIKE ? AND (?='' OR v.mode=?) AND v.updated*1000000+v.rowid<? ORDER BY v.updated DESC,v.rowid DESC LIMIT 30`, '%' + (p.search || '').slice(0, 100) + '%', filter, filter, cursor).all()).results);
+ FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND t.name LIKE ? AND (?='' OR v.mode=?) AND (?='' OR v.channel=?) AND v.updated*1000000+v.rowid<? ORDER BY v.updated DESC,v.rowid DESC LIMIT 30`, '%' + (p.search || '').slice(0, 100) + '%', filter, filter,p.channel||'',p.channel||'', cursor).all()).results);
       }
     case 'history':
       {
         const id = name.parse(p.id);
 
-        return c.json((await q(`SELECT m.*,m.rowid cursor,CASE WHEN j.state='working' THEN j.phase ELSE j.state END job,j.changed,j.due,CASE WHEN json_valid(COALESCE(j.reason,outjob.reason)) THEN json_extract(COALESCE(j.reason,outjob.reason),'$.metaCode') END metaCode FROM messages m LEFT JOIN pending_jobs j ON j.organization_id=m.organization_id AND j.id=m.id LEFT JOIN outbound_attempts att ON att.organization_id=m.organization_id AND att.id=m.id LEFT JOIN pending_jobs outjob ON outjob.organization_id=att.organization_id AND outjob.id=att.job WHERE m.organization_id=? AND m.conversation=? AND m.rowid<? ORDER BY m.rowid DESC LIMIT 40`, id, cursor).all()).results.reverse());
+        return c.json((await q(`SELECT m.*,m.rowid cursor,CASE WHEN j.state='working' THEN j.phase ELSE j.state END job,j.changed,j.due,CASE WHEN m.callback_code IS NOT NULL THEN m.callback_code WHEN json_valid(COALESCE(j.reason,outjob.reason)) THEN json_extract(COALESCE(j.reason,outjob.reason),'$.metaCode') END metaCode FROM messages m LEFT JOIN pending_jobs j ON j.organization_id=m.organization_id AND j.id=m.id LEFT JOIN outbound_attempts att ON att.organization_id=m.organization_id AND att.id=m.id LEFT JOIN pending_jobs outjob ON outjob.organization_id=att.organization_id AND outjob.id=att.job WHERE m.organization_id=? AND m.conversation=? AND m.rowid<? ORDER BY m.rowid DESC LIMIT 40`, id, cursor).all()).results.reverse());
       }
     case 'context':return c.json(await overview(c.env,o,'context',p.id))
     case 'details':
-      return c.json(await q(`SELECT t.name,i.id identity,u.name owner,coalesce(json_extract(pf.config,'$.name'),a.name) agent,coalesce(json_extract(pf.config,'$.active'),a.active) active,v.created,
+      return c.json(await q(`SELECT t.name,coalesce(i.recipient,i.id) identity,u.name owner,coalesce(json_extract(pf.config,'$.name'),a.name) agent,coalesce(json_extract(pf.config,'$.active'),a.active) active,v.created,
  (SELECT count(*) FROM messages WHERE organization_id=v.organization_id AND conversation=v.id) total
  FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact JOIN contact_identities i ON i.organization_id=v.organization_id AND i.contact=t.id LEFT JOIN user u ON u.id=v.owner JOIN agents a ON a.organization_id=v.organization_id LEFT JOIN assignments aa ON aa.organization_id=v.organization_id AND aa.id=v.channel LEFT JOIN profiles pf ON pf.organization_id=aa.organization_id AND pf.id=aa.profile WHERE v.organization_id=? AND v.id=?`, name.parse(p.id)).first());
     default:
@@ -177,6 +181,10 @@ app.post('/api/o/:org/:op', async c => {
     actor = c.get('user');
   const audit = q("INSERT INTO audit_logs(organization_id,id,action,actor) VALUES(?,?,?,?)", uuid(), op, actor);
   switch (op) {
+    case 'channels':{
+      if(!['owner','admin'].includes(c.get('role')))throw new Fault('permission');
+      return c.json(await configure(e,o,actor,p));
+    }
     case 'member':
       {
         const role = z.enum(['admin', 'agent']).parse(p.role);
@@ -203,19 +211,16 @@ app.post('/api/o/:org/:op', async c => {
       }
     case 'test':
       {
-        const channel = await q("SELECT phone FROM channels WHERE organization_id=?").first<{
+        const channel = await q("SELECT phone FROM channels WHERE organization_id=? AND id='main' AND enabled=1").first<{
           phone: string;
         }>();
         if (!channel) return c.json({
           error: 'Configure o canal.'
         }, 409);
-        if (e.MODE === 'local') await receive(e, channel.phone, uuid(), 'wa-demo', 'Amélia Costa', body.parse(p.body), Math.floor(Date.now() / 1000));else if (channel.phone !== e.TEST_PHONE_ID || o !== e.TEST_ORG || !(await fetch('https://graph.facebook.com/' + e.GRAPH_VERSION + '/' + channel.phone + '?fields=id', {
-          headers: {
-            Authorization: 'Bearer ' + e.META_TOKEN
-          }
-        })).ok) return c.json({
-          error: 'Falha na verificação Meta.'
-        }, 400);
+        if (e.MODE === 'local') await receive(e, channel.phone, uuid(), 'wa-demo', 'Amélia Costa', body.parse(p.body), Math.floor(Date.now() / 1000));else {
+          const main=await q("SELECT version FROM channels WHERE organization_id=? AND id='main'").first<{version:number}>();
+          await configure(e,o,actor,{action:'check',id:'main',version:main?.version});
+        }
         break;
       }
     case 'agent':
@@ -252,7 +257,7 @@ app.post('/api/o/:org/:op', async c => {
     }
     case 'resume':{
       const id=name.parse(p.id)
-      const result=await batch(e,[q("UPDATE conversations SET transport=NULL,diagnostic=NULL,version=version+1,updated=unixepoch() WHERE organization_id=? AND id=? AND version=? AND transport IS NOT NULL",id,z.number().int().min(0).parse(p.version)),q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? WHERE changes()=1",uuid(),'resume:'+id,actor)])
+      const result=await batch(e,[q("UPDATE conversations SET transport=NULL,diagnostic=NULL,version=version+1,updated=unixepoch() WHERE organization_id=? AND id=? AND version=? AND transport IS NOT NULL AND EXISTS(SELECT 1 FROM channels c WHERE c.organization_id=conversations.organization_id AND c.id=conversations.channel AND c.enabled=1 AND c.send_blocked=0)",id,z.number().int().min(0).parse(p.version)),q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? WHERE changes()=1",uuid(),'resume:'+id,actor)])
       if(!result[0].meta.changes)throw new Fault('conflict')
       await notifyInbox(e,o,id)
       break
@@ -266,7 +271,7 @@ app.post('/api/o/:org/:op', async c => {
       {
         const id = uuid(),
           v = name.parse(p.id);
-        const result = await batch(e, [q("INSERT INTO messages(organization_id,id,conversation,body,author,status) SELECT ?,?,id,?,'human','pending' FROM conversations WHERE organization_id=? AND id=? AND mode='human' AND transport IS NULL AND owner=? AND last_in>unixepoch()-86400", id, body.parse(p.body), o, v, actor), q("INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'human' FROM conversations WHERE organization_id=? AND id=? AND changes()=1", id, o, v), audit]);
+        const result = await batch(e, [q("INSERT INTO messages(organization_id,id,conversation,body,author,status) SELECT ?,?,id,?,'human','pending' FROM conversations WHERE organization_id=? AND id=? AND mode='human' AND transport IS NULL AND owner=? AND EXISTS(SELECT 1 FROM channels c WHERE c.organization_id=conversations.organization_id AND c.id=conversations.channel AND c.enabled=1 AND c.send_blocked=0 AND (c.provider!='evolution' OR c.state='open')) AND last_in>unixepoch()-86400", id, body.parse(p.body), o, v, actor), q("INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'human' FROM conversations WHERE organization_id=? AND id=? AND changes()=1", id, o, v), audit]);
         if (!result[0].meta.changes) return c.json({
           error: 'Assuma a conversa dentro da janela de 24 horas.'
         }, 409);

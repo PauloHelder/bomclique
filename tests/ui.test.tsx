@@ -44,10 +44,9 @@ test('WhatsApp permite texto no rodapé e bloqueia mensagens vazias',()=>{
   expect(bar('Olá')).toContain('<textarea')
 })
 
-test('Simulador disponível apenas no canal local configurado',()=>{
-  const channel=(local:boolean,phone?:string)=>render(<Channel id="1" local={local} phone={phone} save={async()=>{}}/>)
-  expect(channel(true,'demo')).toContain('Simular recepção')
-  expect(channel(false,'1')).toContain('Testar ligação')
-  expect(channel(false,'1')).not.toContain('Simular recepção')
-  expect(channel(true)).toContain('Associar canal')
+test('Canais mostra a acção de adicionar sem expor credenciais ou simulador',()=>{
+  const html=render(<Channel base="o/1/" local={false}/>)
+  expect(html).toContain('Adicionar canal')
+  expect(html).not.toContain('Simular recepção')
+  expect(html).not.toContain('password')
 })

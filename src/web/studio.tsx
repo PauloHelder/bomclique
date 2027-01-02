@@ -524,7 +524,7 @@ export function Studio({ org, run, local, section }: Context & { section: string
             </div>
             {d.channels.map((c) => (
               <label key={c.id}>
-                Canal {c.id}
+                Canal {c.name}
                 <Select
                   value={c.profile || 'main'}
                   onChange={(ev) => {

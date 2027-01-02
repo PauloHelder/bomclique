@@ -196,7 +196,6 @@ function Settings({
   }, []);
   if (!data) return <Skeleton />;
   const {
-    channel,
     agent,
     faq
   } = data;
@@ -212,7 +211,7 @@ function Settings({
       <label>Resposta<Textarea required name="answer" defaultValue={item?.answer}/></label>
     </DrawerForm>
   }
-  if(!agentPage)return <Channel local={local} phone={channel?.phone} id={org.id} save={save}/>
+  if(!agentPage)return <Channel local={local} base={base}/>
   return <div className="settings">
     <Card className="stack"><div className="line"><h2>{agent.name}</h2><Badge active={!!agent.active}>{agent.active?'Activo':'Inactivo'}</Badge></div>
       <p>{agent.instructions}</p>

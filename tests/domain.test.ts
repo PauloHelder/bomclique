@@ -42,6 +42,8 @@ beforeEach(() => {
     'migrations/0003_guards.sql',
     'migrations/0004_operations.sql',
     'migrations/0005_live_inbox.sql',
+    'migrations/0006_channels.sql',
+    'migrations/0007_send_block.sql',
     'tests/seed.sql',
   ])
     db.exec(readFileSync(f, 'utf8'));
@@ -716,37 +718,52 @@ const timetable = `## Horários de funcionamento
 | Sábado | 08h00–14h00 |
 | Domingo | Encerrado |
 | Feriados | Mediante confirmação |`;
-const hoursReply = 'Atendemos de segunda a sexta das 08h00 às 18h00 e sábado das 08h00 às 14h00. Domingo encerrado. Feriados mediante confirmação.';
+const hoursReply =
+  'Atendemos de segunda a sexta das 08h00 às 18h00 e sábado das 08h00 às 14h00. Domingo encerrado. Feriados mediante confirmação.';
 
 test('RAG • preserva intervalos e condições do Bom Sorriso sem exigir condições de outros serviços', () => {
   const evidence = [timetable + '\nImplantes apenas mediante avaliação.'];
   const check = (answer: string) => validAnswer('Qual o horário?', answer, evidence);
   expect(check(hoursReply)).toBe(true);
   expect(check(hoursReply.replaceAll(' às ', '–'))).toBe(true);
-  for (const answer of [hoursReply.replace('18h00', '14h00').replace('14h00.', '18h00.'),
-    hoursReply.replace('Domingo encerrado.', ''), hoursReply.replace(' mediante confirmação', ''),
-    hoursReply.replace('Feriados mediante confirmação.', ''), hoursReply.replace('encerrado', 'aberto')])
+  for (const answer of [
+    hoursReply.replace('18h00', '14h00').replace('14h00.', '18h00.'),
+    hoursReply.replace('Domingo encerrado.', ''),
+    hoursReply.replace(' mediante confirmação', ''),
+    hoursReply.replace('Feriados mediante confirmação.', ''),
+    hoursReply.replace('encerrado', 'aberto'),
+  ])
     expect(check(answer)).toBe(false);
 });
 
 test('RAG • associa o preço à consulta indicada na pergunta e na resposta', () => {
   const general = 'Consulta geral = 15.000 Kz';
   const specialist = 'Consulta de especialidade = 25.000 Kz';
-  for (const evidence of [[general, specialist], [general + '; ' + specialist], [general + ' e ' + specialist],
-    ['| Consulta geral | 15.000 Kz |\n| Consulta de especialidade | 25.000 Kz |']]) {
+  for (const evidence of [
+    [general, specialist],
+    [general + '; ' + specialist],
+    [general + ' e ' + specialist],
+    ['| Consulta geral | 15.000 Kz |\n| Consulta de especialidade | 25.000 Kz |'],
+  ]) {
     const check = (answer: string) => validAnswer('Quanto custa a consulta geral?', answer, evidence);
     expect(check('A consulta geral custa 15.000 Kz.')).toBe(true);
     expect(check('15.000 Kz')).toBe(true);
     expect(check('25.000 Kz')).toBe(false);
     expect(check('A consulta geral custa 25.000 Kz.')).toBe(false);
     expect(validAnswer('Preços?', general + '; ' + specialist, evidence)).toBe(true);
-    expect(validAnswer('Preços?', 'Consulta geral = 25.000 Kz; Consulta de especialidade = 15.000 Kz', evidence)).toBe(false);
+    expect(
+      validAnswer('Preços?', 'Consulta geral = 25.000 Kz; Consulta de especialidade = 15.000 Kz', evidence),
+    ).toBe(false);
   }
 });
 
 test('Bom Sorriso • Playground usa os dias e horas, mesmo com tabela entre chunks', async () => {
   await setupBusiness();
-  const content = '# Clínica Bom Sorriso\n' + 'Apresentação. '.repeat(150) + '\n' + timetable +
+  const content =
+    '# Clínica Bom Sorriso\n' +
+    'Apresentação. '.repeat(150) +
+    '\n' +
+    timetable +
     '\n## Contactos\nFora do horário deixe mensagem.\n## Serviços\nOrtodontia e implantes.\nApenas mediante avaliação.';
   await saveDocument(e, 'demo0', { title: 'Clínica Bom Sorriso', category: 'Prime', content });
   await drain();
@@ -755,24 +772,37 @@ test('Bom Sorriso • Playground usa os dias e horas, mesmo com tabela entre chu
     expect(source.text).toContain(timetable);
     expect(source.text).not.toContain('deixe mensagem');
   }
-  expect((await search(e, 'demo0', ['Prime'], 'Que tratamentos oferecem?'))[0].text)
-    .toContain('Ortodontia e implantes.\nApenas mediante avaliação.');
+  expect((await search(e, 'demo0', ['Prime'], 'Que tratamentos oferecem?'))[0].text).toContain(
+    'Ortodontia e implantes.\nApenas mediante avaliação.',
+  );
   expect(await search(e, 'demo0', ['Prime'], 'Estacionamento?')).toEqual([]);
-  expect(await change('preview', { profile: one('profiles').id, input: 'Estacionamento?' }))
-    .toMatchObject({ tool: 'handoff_to_human' });
+  expect(await change('preview', { profile: one('profiles').id, input: 'Estacionamento?' })).toMatchObject({
+    tool: 'handoff_to_human',
+  });
   e.MODE = 'staging';
-  const run = vi.fn().mockResolvedValueOnce({
-    response: { tool: 'search_knowledge', query: 'horário', service: '', quantity: 1 },
-  }).mockResolvedValueOnce({ response: { answer: hoursReply, citations: [0] } });
+  const run = vi
+    .fn()
+    .mockResolvedValueOnce({
+      response: { tool: 'search_knowledge', query: 'horário', service: '', quantity: 1 },
+    })
+    .mockResolvedValueOnce({ response: { answer: hoursReply, citations: [0] } });
   e.AI = { run } as unknown as Ai;
-  expect(await change('preview', { profile: one('profiles').id, input: 'Quais são os horários?' }))
-    .toMatchObject({ reply: hoursReply, sources: [{ title: 'Clínica Bom Sorriso', text: expect.stringContaining(timetable) }] });
+  expect(
+    await change('preview', { profile: one('profiles').id, input: 'Quais são os horários?' }),
+  ).toMatchObject({
+    reply: hoursReply,
+    sources: [{ title: 'Clínica Bom Sorriso', text: expect.stringContaining(timetable) }],
+  });
 });
 
 test('RAG • rejeita cabeçalhos, dias incompletos, invenções e perda de condições', () => {
   expect(sections('## Horários\n| Dia | Hora |\n| --- | --- |')).toEqual([]);
-  for (const reply of ['Dias Horário', 'Atendemos de segunda a sexta das 08:00 às 18:00.',
-    hoursReply.replace('08h00', '09h00'), hoursReply.replace('18h00', '20h00')])
+  for (const reply of [
+    'Dias Horário',
+    'Atendemos de segunda a sexta das 08:00 às 18:00.',
+    hoursReply.replace('08h00', '09h00'),
+    hoursReply.replace('18h00', '20h00'),
+  ])
     expect(validAnswer('Horários?', reply, [timetable])).toBe(false);
   const evidence = ['Implantes apenas mediante avaliação.'];
   expect(validAnswer('Implantes?', 'Temos implantes.', evidence)).toBe(false);
@@ -780,7 +810,9 @@ test('RAG • rejeita cabeçalhos, dias incompletos, invenções e perda de cond
   expect(validAnswer('Preço?', 'Custa 500 Kz.', evidence)).toBe(false);
   const services = ['Ortodontia mediante avaliação.', 'Implantes apenas para adultos.'];
   expect(validAnswer('Implantes?', 'Implantes apenas para adultos.', services)).toBe(true);
-  expect(validAnswer('Serviços?', 'Implantes mediante avaliação e ortodontia apenas para adultos.', services)).toBe(false);
+  expect(
+    validAnswer('Serviços?', 'Implantes mediante avaliação e ortodontia apenas para adultos.', services),
+  ).toBe(false);
 });
 
 test('Playground • combina fontes de serviços e rejeita citações inexistentes', async () => {
@@ -794,7 +826,8 @@ test('Playground • combina fontes de serviços e rejeita citações inexistent
   const preview = () => change('preview', { profile: one('profiles').id, input });
   const answer = 'Temos ortodontia mediante avaliação e implantes apenas para adultos.';
   const proposal = { response: { tool: 'search_knowledge', query: input, service: '', quantity: 1 } };
-  const run = vi.fn()
+  const run = vi
+    .fn()
     .mockResolvedValueOnce(proposal)
     .mockResolvedValueOnce({ response: { answer, citations: [0, 1] } })
     .mockResolvedValueOnce(proposal)
@@ -802,4 +835,488 @@ test('Playground • combina fontes de serviços e rejeita citações inexistent
   e.AI = { run } as unknown as Ai;
   expect(await preview()).toMatchObject({ reply: answer, sources: [{ title: 'Guia' }, { title: 'Guia' }] });
   expect(await preview()).toMatchObject({ tool: 'handoff_to_human' });
+});
+
+import { channels, configure } from '../src/server/channels';
+import { evolutionWebhook } from '../src/server/webhook';
+import { EvolutionWhatsAppProvider, evolutionOrigin } from '../src/server/providers';
+import { agent } from '../src/server/engine';
+
+async function evolution(profile = 'main') {
+  e.EVOLUTION_URL = 'https://evolution.example.com';
+  e.CHANNEL_ROUTES = JSON.stringify({ 'evo:Loja': 'demo0' });
+  e.MASTER_KEY = btoa('t'.repeat(32));
+  e.BASE_URL = 'https://app.example.com';
+  const p = {
+    action: 'add',
+    provider: 'evolution',
+    profile,
+    name: 'Loja',
+    external: 'Loja',
+    key: 'mock-access',
+    consent: true,
+  };
+  await expect(configure(e, 'demo1', 'u', p)).rejects.toThrow();
+  const result = await configure(e, 'demo0', 'u', p);
+  const channel = String(result.id);
+  const row = one("channels WHERE provider='evolution'");
+  expect(row.credential).not.toContain(p.key);
+  const secret = await vault(e, 'demo0', 'hook:' + channel, String(row.hook), true);
+  const list = JSON.stringify(await channels(e, 'demo0'));
+  for (const sensitive of [secret, p.key, String(row.credential), String(row.hook)])
+    expect(list).not.toContain(sensitive);
+  const post = (event: string, data: unknown, token = secret, instance = 'Loja') =>
+    evolutionWebhook(
+      e,
+      new Request('https://app.example.com/api/evolution/' + channel, {
+        method: 'POST',
+        headers: { 'x-bomclique-secret': token },
+        body: JSON.stringify({
+          event,
+          data,
+          instance,
+          organization_id: 'demo1',
+          server_url: 'http://127.0.0.1',
+        }),
+      }),
+      channel,
+    );
+  const message = {
+    key: { id: 'same', fromMe: false, remoteJid: '244911111111@s.whatsapp.net' },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: { conversation: 'Qual é o horário?' },
+  };
+  return { post, message, channel };
+}
+test('Evolution • autenticação, eco, grupos, mídia e histórico ficam fora da fila', async () => {
+  const { post, message } = await evolution();
+  expect(await post('messages.upsert', message, 'wrong')).toBe(403);
+  expect(await post('messages.upsert', message, undefined, 'Outra')).toBe(403);
+  for (const key of [{ fromMe: true }, { remoteJid: 'status@broadcast' }, { remoteJid: '123@g.us' }])
+    await post('messages.upsert', { ...message, key: { ...message.key, ...key } });
+  await post('messages.upsert', { ...message, message: { imageMessage: {} } });
+  await post('messages.upsert', { ...message, messageTimestamp: 1 });
+  await post('messages.set', message);
+  expect(send).not.toHaveBeenCalled();
+  expect(one('contacts')).toBeUndefined();
+});
+test('Evolution • duas empresas, dois agentes, identidades e deduplicação por canal', async () => {
+  await setupBusiness();
+  const second = (await change('profile', {
+    name: 'Bia',
+    role: 'Vendedor',
+    active: true,
+    tools: [...actions],
+    bases: ['Loja'],
+  })) as { id: string };
+  const { post, message, channel } = await evolution(second.id);
+  expect((await agent(e, 'demo0', channel)).a.bases).toEqual(['Loja']);
+  expect((await agent(e, 'demo0', 'main')).a.bases).toEqual(['FAQ', 'Prime']);
+  await post('connection.update', { state: 'open' });
+  await post('messages.upsert', message);
+  await post('MESSAGES_UPSERT', message);
+  for (const phone of ['fake0', 'fake1'])
+    await receive(e, phone, 'same', '244911111111', 'Demo', 'Olá', message.messageTimestamp);
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(db.prepare("SELECT * FROM contacts WHERE organization_id='demo0'").all()).toHaveLength(2);
+  expect(db.prepare("SELECT * FROM contacts WHERE organization_id='demo1'").all()).toHaveLength(1);
+  await post('connection.update', { state: 'close' });
+  await consume(e, id());
+  expect(one('pending_jobs').state).toBe('cancelled');
+  expect(one('outbound_attempts')).toBeUndefined();
+});
+test('Evolution • REST, resposta antecipada e estado monotónico', async () => {
+  const { post, message, channel } = await evolution();
+  const mock = vi.fn(async (url: string, init: RequestInit) => {
+    expect(url.startsWith(e.EVOLUTION_URL!)).toBe(true);
+    expect(init.redirect).toBe('manual');
+    expect(new Headers(init.headers).get('apikey')).toBe('mock-access');
+    if (url.endsWith('/webhook/find/Loja')) return Response.json(null);
+    if (url.endsWith('/webhook/set/Loja')) {
+      const { webhook } = JSON.parse(String(init.body));
+      expect(await post('connection.update', { state: 'open' }, webhook.headers['x-bomclique-secret'])).toBe(
+        200,
+      );
+      return Response.json({});
+    }
+    if (url.endsWith('/instance/connectionState/Loja'))
+      return Response.json({ instance: { instanceName: 'Loja', state: 'open' } });
+    expect(url).toContain('/message/sendText/Loja');
+    expect(JSON.parse(String(init.body)).number).toBe('244911111111');
+    const update = { keyId: 'early', fromMe: true, remoteJid: message.key.remoteJid };
+    for (const status of ['DELIVERY_ACK', 'SERVER_ACK', 'DELIVERY_ACK'])
+      await post('messages.update', { ...update, status });
+    return Response.json({ key: { id: 'early' } });
+  });
+  vi.stubGlobal('fetch', mock);
+  try {
+    for (const action of ['subscribe', 'check'])
+      await configure(e, 'demo0', 'u', { id: channel, version: 1, action });
+    await post('messages.upsert', message);
+    await consume(e, id());
+    await consume(e, id());
+    expect(one("messages WHERE author='ai'").status).toBe('delivered');
+    expect(mock).toHaveBeenCalledTimes(6);
+    expect(one("channels WHERE provider='evolution'").last_delivery).toBe('delivered');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+test('Evolution • endereços proibidos, timeout incerto e acesso recusado', async () => {
+  const { channel } = await evolution();
+  for (const origin of [
+    'http://public.example',
+    'https://127.0.0.1',
+    'https://[::1]',
+    'https://host.local',
+    'https://user@host.example',
+    'https://host.example/path',
+  ])
+    expect(() => evolutionOrigin({ ...e, EVOLUTION_URL: origin })).toThrow();
+  const api = new EvolutionWhatsAppProvider(e, 'Loja', 'mock');
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValue(new Response(null, { status: 401 })),
+  );
+  try {
+    expect(await api.send('', '244911111111', 'Olá')).toMatchObject({ category: 'unknown' });
+    await expect(configure(e, 'demo0', 'u', { action: 'check', id: channel, version: 1 })).rejects.toThrow();
+    expect(one("channels WHERE provider='evolution'")).toMatchObject({
+      enabled: 1,
+      send_blocked: 1,
+      error: 'auth',
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+test('Meta • callback 131031 assinado após aceite bloqueia canal sem mudar preferência nem repetir', async () => {
+  await incoming();
+  await consume(e, id(), { send: async () => 'accepted-id' });
+  const body = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              metadata: { phone_number_id: 'fake0' },
+              statuses: [
+                { id: 'accepted-id', status: 'failed', errors: [{ code: 131031, title: 'sensitive' }] },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(e.META_SECRET),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = Buffer.from(await crypto.subtle.sign('HMAC', key, enc.encode(body))).toString('hex');
+  expect(
+    await webhook(
+      e,
+      new Request('https://example.com', {
+        method: 'POST',
+        body,
+        headers: { 'x-hub-signature-256': 'sha256=' + sig },
+      }),
+    ),
+  ).toBe(200);
+  expect(one('conversations')).toMatchObject({
+    preference: 'ai',
+    mode: 'ai',
+    diagnostic: '{"metaCode":131031}',
+  });
+  expect(one('channels')).toMatchObject({ enabled: 1, send_blocked: 1, error: '131031' });
+  const timestamp = Math.floor(Date.now() / 1000);
+  const next = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              metadata: { phone_number_id: 'fake0' },
+              messages: ['person', 'other'].map((from) => ({
+                from,
+                id: 'blocked-' + from,
+                type: 'text',
+                text: { body: 'Nova entrada' },
+                timestamp,
+              })),
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const signed = Buffer.from(await crypto.subtle.sign('HMAC', key, enc.encode(next))).toString('hex');
+  expect(
+    await webhook(
+      e,
+      new Request('https://example.com/api/webhook', {
+        method: 'POST',
+        body: next,
+        headers: { 'x-hub-signature-256': 'sha256=' + signed },
+      }),
+    ),
+  ).toBe(200);
+  expect(
+    db.prepare("SELECT * FROM messages WHERE body='Nova entrada' AND status='received'").all(),
+  ).toHaveLength(2);
+  expect(db.prepare('SELECT * FROM pending_jobs').all()).toHaveLength(1);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(one("conversations WHERE transport='failed'")).toMatchObject({
+    preference: 'ai',
+    mode: 'ai',
+    diagnostic: '{"metaCode":131031}',
+  });
+  await configure(e, 'demo0', 'u', { action: 'check', id: 'main', version: 1 });
+  expect(one('channels')).toMatchObject({ send_blocked: 1, error: '131031' });
+  await expect(configure(e, 'demo0', 'u', { action: 'unblock', id: 'main', version: 1 })).rejects.toThrow();
+  await configure(e, 'demo0', 'u', { action: 'unblock', confirm: true, id: 'main', version: 1 });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(one('conversations WHERE diagnostic IS NOT NULL')).toMatchObject({
+    transport: null,
+    preference: 'ai',
+  });
+  await receive(e, 'fake0', 'fresh', 'person', 'Demo', 'Nova pergunta', timestamp);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+test('Migração 0006 • canal principal, histórico, contacto, perfil e fila pendente', () => {
+  const legacy = new DatabaseSync(':memory:');
+  for (const path of ['0001', '0002_intelligence', '0003_guards', '0004_operations', '0005_live_inbox'])
+    legacy.exec(readFileSync('migrations/' + path + '.sql', 'utf8'));
+  legacy.exec(readFileSync('tests/seed.sql', 'utf8'));
+  legacy.exec(`INSERT INTO contacts(organization_id,id,name) VALUES('demo0','p','Ana');
+    INSERT INTO contact_identities(organization_id,id,contact) VALUES('demo0','244','p');
+    INSERT INTO conversations(organization_id,id,channel,contact,last_in) VALUES('demo0','v','main','p',unixepoch());
+    INSERT INTO messages(organization_id,id,conversation,body,author,status) VALUES('demo0','m','v','Olá','contact','received');
+    INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) VALUES('demo0','m','v',0,'ai');
+    INSERT INTO profiles(organization_id,id,config) VALUES('demo0','a','{}');
+    INSERT INTO assignments(organization_id,id,profile) VALUES('demo0','main','a');`);
+  legacy.exec(readFileSync('migrations/0006_channels.sql', 'utf8'));
+  legacy.exec(
+    "UPDATE channels SET enabled=0,error='131031' WHERE organization_id='demo1'; INSERT INTO channels(organization_id,id,phone,enabled) VALUES('demo1','off','inactive',0)",
+  );
+  legacy.exec(readFileSync('migrations/0007_send_block.sql', 'utf8'));
+  expect(legacy.prepare("SELECT * FROM channels WHERE phone='fake1'").get()).toMatchObject({
+    enabled: 1,
+    send_blocked: 1,
+    error: '131031',
+  });
+  expect(legacy.prepare("SELECT * FROM channels WHERE phone='inactive'").get()).toMatchObject({
+    enabled: 0,
+    send_blocked: 0,
+  });
+  expect(
+    legacy
+      .prepare(
+        `SELECT c.phone,a.profile,i.id,m.body,j.state FROM channels c
+    JOIN assignments a USING(organization_id,id) JOIN conversations v ON v.organization_id=c.organization_id AND v.channel=c.id
+    JOIN contact_identities i ON i.contact=v.contact JOIN messages m ON m.conversation=v.id
+    JOIN pending_jobs j ON j.id=m.id`,
+      )
+      .get(),
+  ).toMatchObject({ phone: 'fake0', profile: 'a', id: '244', body: 'Olá', state: 'ready' });
+  expect(legacy.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  legacy.close();
+});
+
+test('Meta adicional • credencial isolada, edição sem troca de rota e diagnóstico 190', async () => {
+  e.MASTER_KEY = btoa('m'.repeat(32));
+  e.CHANNEL_ROUTES = JSON.stringify({ '123456': 'demo0' });
+  const config = { provider: 'meta', external: '123456', name: 'Suporte', profile: 'main', consent: true };
+  const { id: channel } = await configure(e, 'demo0', 'u', {
+    action: 'add',
+    ...config,
+    key: 'private-token',
+  });
+  const edit = { ...config, action: 'edit', id: channel, version: 1 };
+  await expect(configure(e, 'demo0', 'u', { ...edit, external: '456' })).rejects.toThrow();
+  await configure(e, 'demo0', 'u', { ...edit, name: 'Recepção' });
+  await expect(configure(e, 'demo0', 'u', edit)).rejects.toThrow();
+  const mock = vi.fn(async (_url: string, init: RequestInit) => {
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer private-token');
+    return Response.json({ error: { code: 190, message: 'private-token' } }, { status: 400 });
+  });
+  vi.stubGlobal('fetch', mock);
+  try {
+    await expect(configure(e, 'demo0', 'u', { action: 'check', id: channel, version: 2 })).rejects.toThrow();
+    expect(mock).toHaveBeenCalledOnce();
+    expect(one("channels WHERE phone='123456'")).toMatchObject({
+      enabled: 1,
+      send_blocked: 1,
+      error: '190',
+      name: 'Recepção',
+    });
+    expect(JSON.stringify(await channels(e, 'demo0'))).not.toContain('private-token');
+    expect(one("channels WHERE phone='fake0'").enabled).toBe(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+test('Evolution • QR só por pedido, sem persistência e sem seguir redireccionamentos', async () => {
+  const { channel } = await evolution();
+  const qr = 'data:image/png;base64,AAAA';
+  const mock = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ instance: { instanceName: 'Loja', state: 'close' } }))
+    .mockResolvedValueOnce(Response.json({ base64: qr }))
+    .mockResolvedValueOnce(Response.redirect('https://elsewhere.example', 302));
+  vi.stubGlobal('fetch', mock);
+  try {
+    expect(await configure(e, 'demo0', 'u', { action: 'connect', id: channel, version: 1 })).toEqual({ qr });
+    expect(JSON.stringify(one("channels WHERE provider='evolution'"))).not.toContain(qr);
+    expect(JSON.stringify(await channels(e, 'demo0'))).not.toContain(qr);
+    await expect(configure(e, 'demo0', 'u', { action: 'check', id: channel, version: 1 })).rejects.toThrow();
+    expect(mock).toHaveBeenCalledTimes(3);
+    for (const [url, options] of mock.mock.calls) {
+      expect(url.startsWith(e.EVOLUTION_URL)).toBe(true);
+      expect(options.redirect).toBe('manual');
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('Evolution • guardar e testar não escrevem, destino de terceiros nunca é substituído', async () => {
+  let existing = { url: 'https://third.example/secret-path', headers: { apikey: 'private' }, enabled: false };
+  const mock = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith('/instance/connectionState/Loja'))
+      return Response.json({ instance: { instanceName: 'Loja', state: 'open' } });
+    if (url.endsWith('/webhook/find/Loja')) return Response.json(existing);
+    if (init.method === 'POST') existing = JSON.parse(String(init.body)).webhook;
+    return Response.json({});
+  });
+  vi.stubGlobal('fetch', mock);
+  try {
+    const { channel } = await evolution();
+    expect(mock).not.toHaveBeenCalled();
+    const run = (action: string) => configure(e, 'demo0', 'u', { id: channel, version: 1, action });
+    await run('check');
+    expect(mock).toHaveBeenCalledOnce();
+    for (const enabled of [false, true]) {
+      existing.enabled = enabled;
+      const before = structuredClone(existing);
+      expect(await run('inspect')).toEqual({ webhook: 'occupied' });
+      expect(await run('subscribe')).toEqual({ webhook: 'occupied' });
+      expect(existing).toEqual(before);
+    }
+    existing.url = e.BASE_URL + '/api/evolution/' + channel;
+    expect(await run('inspect')).toEqual({ webhook: 'bomclique' });
+    existing.url += '-other';
+    expect(await run('subscribe')).toEqual({ webhook: 'occupied' });
+    expect(mock.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    expect(JSON.stringify(await channels(e, 'demo0'))).not.toContain('private');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('Evolution • consulta inconclusiva impede POST incluindo null sem instância confirmada', async () => {
+  const { channel } = await evolution();
+  const mock = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('timeout'))
+    .mockResolvedValueOnce(new Response('bad json'))
+    .mockResolvedValueOnce(Response.json({}, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ enabled: false }))
+    .mockResolvedValueOnce(Response.json(null))
+    .mockResolvedValueOnce(Response.json({ instance: { instanceName: 'Outra', state: 'open' } }));
+  vi.stubGlobal('fetch', mock);
+  try {
+    for (let i = 0; i < 5; i++)
+      expect(await configure(e, 'demo0', 'u', { action: 'subscribe', id: channel, version: 1 })).toEqual({
+        webhook: 'unknown',
+      });
+    expect(mock.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test.each([190, 131031, null])(
+  'Meta • falha %s isola envios e conserva recepção nos outros canais',
+  async (code) => {
+    db.exec(
+      "INSERT INTO channels(organization_id,id,provider,phone) VALUES('demo0','second','fake','fake2')",
+    );
+    const time = Math.floor(Date.now() / 1000);
+    await incoming();
+    const job = id();
+    await receive(e, 'fake0', 'pending', 'next', 'Demo', 'Olá', time);
+    const pending = String(one('pending_jobs ORDER BY rowid DESC').id);
+    const provider = {
+      send: vi.fn(async () => sendFailure(code ? 400 : 401, code ? { error: { code } } : {})),
+    };
+    await consume(e, job, provider);
+    expect(one("channels WHERE phone='fake0'")).toMatchObject({
+      enabled: 1,
+      send_blocked: 1,
+      error: String(code ?? 'auth'),
+    });
+    expect(one('pending_jobs ORDER BY rowid DESC')).toMatchObject({ state: 'cancelled' });
+    send.mockClear();
+    for (const phone of ['fake0', 'fake1', 'fake2'])
+      await receive(e, phone, 'same', 'next', 'Demo', 'Nova entrada', time);
+    expect(db.prepare("SELECT * FROM messages WHERE body='Nova entrada'").all()).toHaveLength(3);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(db.prepare('SELECT * FROM channels WHERE send_blocked=0').all()).toHaveLength(2);
+    await configure(e, 'demo0', 'u', { id: 'main', action: 'disable', version: 1 });
+    await receive(e, 'fake0', 'ignored', 'next', 'Demo', 'Desactivado', time);
+    expect(one("messages WHERE external='ignored'")).toBeUndefined();
+    await configure(e, 'demo0', 'u', { id: 'main', action: 'enable', version: 2, confirm: true });
+    expect(one("channels WHERE phone='fake0'").send_blocked).toBe(1);
+    await configure(e, 'demo0', 'u', { id: 'main', action: 'unblock', version: 3, confirm: true });
+    await consume(e, pending, provider);
+    expect(provider.send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+  },
+);
+
+test('Evolution • destino ocupado durante a confirmação de uma instância impede escrita', async () => {
+  const { channel } = await evolution();
+  const mock = vi.fn()
+    .mockResolvedValueOnce(Response.json(null))
+    .mockResolvedValueOnce(Response.json({ instance: { instanceName: 'Loja', state: 'open' } }))
+    .mockResolvedValueOnce(Response.json({ url: 'https://third.example', enabled: false }));
+  vi.stubGlobal('fetch', mock);
+  try {
+    expect(await configure(e, 'demo0', 'u', { action: 'subscribe', id: channel, version: 1 }))
+      .toEqual({ webhook: 'occupied' });
+    expect(mock.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'GET']);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('Bloqueio de canal • trava envio humano e não reabre uma entrega incerta', async () => {
+  await incoming();
+  const v = String(one('conversations').id);
+  await takeover(e, 'demo0', v, 'human', 'u');
+  db.exec(`UPDATE channels SET send_blocked=1,error='auth' WHERE organization_id='demo0';
+    INSERT INTO messages(organization_id,id,conversation,body,author,status)
+      SELECT organization_id,'manual',id,'Olá','human','pending' FROM conversations;
+    INSERT INTO pending_jobs(organization_id,id,conversation,version,kind)
+      SELECT organization_id,'manual',id,version,'human' FROM conversations;`);
+  const provider = { send: vi.fn(async () => 'never') };
+  await consume(e, 'manual', provider);
+  expect(provider.send).not.toHaveBeenCalled();
+  expect(one("pending_jobs WHERE id='manual'").state).toBe('cancelled');
+  db.exec("UPDATE conversations SET transport='unknown'");
+  await configure(e, 'demo0', 'u', { action: 'unblock', id: 'main', version: 1, confirm: true });
+  expect(one('conversations')).toMatchObject({ transport: 'unknown', preference: 'human' });
 });
