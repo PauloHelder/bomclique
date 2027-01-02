@@ -219,7 +219,7 @@ test('janela de atendimento expirada', async () => {
   expect(one('outbound_attempts')).toBeUndefined();
 });
 test('tomada humana durante geração impede envio', async () => {
-  await incoming();
+  await incoming('Onde fica a clínica?');
   const v = String(one('conversations').id);
   e.MODE = 'staging';
   e.TEST_ORG = 'demo0';
@@ -614,7 +614,7 @@ test('C • ausência de autorização e falha do fornecedor terminam em handoff
   expect(one('offers')).toBeUndefined();
   expect(one('runs').reason).toBe('permission');
   await takeover(e, 'demo0', String(one('conversations').id), 'ai', 'u');
-  await incoming('Qual é o horário?', uuid());
+  await incoming('Onde fica a clínica?', uuid());
   e.MODE = 'staging';
   e.TEST_ORG = 'demo0';
   e.TEST_PHONE_ID = 'fake0';
@@ -803,6 +803,7 @@ test('Bom Sorriso • Playground usa os dias e horas, mesmo com tabela entre chu
     reply: naturalHours,
     sources: [{ title: 'Clínica Bom Sorriso', text: expect.stringContaining(timetable) }],
   });
+  expect(run).not.toHaveBeenCalled();
 });
 
 test('RAG • rejeita cabeçalhos, dias incompletos, invenções e perda de condições', () => {
@@ -852,7 +853,7 @@ test('Playground • combina fontes de serviços e rejeita citações inexistent
     .mockResolvedValueOnce(proposal)
     .mockResolvedValueOnce({ response: { answer: answer + ' Preço 200 Kz.', citations: [0, 1] } });
   expect(await mixed()).toMatchObject({ reply: expect.stringContaining('assistente virtual.\n\n' + answer) });
-  expect(await mixed()).toMatchObject({ tool: 'handoff_to_human', sources: [] });
+  expect(await mixed()).toMatchObject({ tool: 'handoff_to_human', reason: 'model_rejected', sources: [] });
 });
 
 import { channels, configure } from '../src/server/channels';
@@ -1639,7 +1640,7 @@ test('03.2 • mensagens sociais preservam a escolha e a confirmação da marca�
 });
 test.each([
   ['Olá! Quero falar com uma pessoa', 'requested'],
-  ['Onde estacionar o carro?', 'coverage'],
+  ['Onde estacionar o carro?', 'search_empty'],
 ])('03.2 • transferência persistente para %s', async (input, reason) => {
   await setupBusiness();
   expect(await say(input)).toContain('atendimento humano');
@@ -1906,4 +1907,98 @@ test('03.2 • tom acolhedor e seguimento respeitam instruções e permissões',
     tools: ['search_knowledge', 'check_availability'],
   });
   expect(await say('A que horas abrem?')).toContain('Quer que consulte os horários disponíveis?');
+});
+
+const hoursInput = 'Qual é o horário de atendimento?';
+test('Horário • Playground e WhatsApp repetem a resposta sem classificação, embeddings ou geração', async () => {
+  await setupBusiness();
+  await saveDocument(e, 'demo0', { category: 'Prime', title: 'Bom Sorriso', content: timetable });
+  for (const [org, category] of [
+    ['demo1', 'Prime'],
+    ['demo0', 'Privado'],
+  ])
+    await saveDocument(e, org, { category, title: 'Outro', content: timetable.replace('18h00', '22h00') });
+  await drain();
+  e.MODE = 'staging';
+  e.TEST_ORG = 'demo0';
+  e.TEST_PHONE_ID = 'fake0';
+  const run = vi.fn().mockRejectedValue(Error('IA indisponível'));
+  e.AI = { run } as unknown as Ai;
+  e.VECTOR = { query: vi.fn() } as unknown as VectorizeIndex;
+  const send = vi.fn(async () => uuid());
+  const profile = one('profiles').id;
+  let memory: unknown;
+  for (let i = 0; i < 8; i++) {
+    const input = (i % 2 ? '' : 'Saudações, ') + hoursInput;
+    const result = (await change('preview', { profile, input, memory })) as {
+      memory: unknown;
+      reply: string;
+    };
+    memory = result.memory;
+    expect(result).toMatchObject({
+      tool: 'search_knowledge',
+      reason: '',
+      sources: [{ title: 'Bom Sorriso' }],
+    });
+    expect(result.reply.endsWith(naturalHours)).toBe(true);
+    await incoming(input, uuid());
+    const job = String(one('pending_jobs ORDER BY rowid DESC').id);
+    await consume(e, job, { send });
+    await consume(e, job, { send });
+    expect(send).toHaveBeenNthCalledWith(i + 1, 'fake0', 'person', result.reply);
+    expect(one('conversations').mode).toBe('ai');
+  }
+  expect(send).toHaveBeenCalledTimes(8);
+  expect(run).not.toHaveBeenCalled();
+  expect(e.VECTOR.query).not.toHaveBeenCalled();
+});
+test.each([
+  timetable.replace('14h00', '16h00'),
+  timetable.replace('08h00–14h00', '14h00–08h00'),
+  timetable.replace('18h00', '28h00'),
+  timetable.replace('Mediante confirmação', ''),
+  timetable.replace('Mediante confirmação', 'Encerrado'),
+  timetable + '\n| Domingo | 09h00–11h00 |',
+])('Horário • informação ambígua ou inválida %#', async (content) => {
+  await setupBusiness();
+  for (const table of [timetable, content])
+    await saveDocument(e, 'demo0', { category: 'Prime', title: 'Horários', content: table });
+  await drain();
+  await say(hoursInput);
+  expect(one('conversations')).toMatchObject({ mode: 'human', handoff: 'schedule_ambiguous' });
+  expect(one('runs')).toMatchObject({ reason: 'schedule_ambiguous', sources: '[]' });
+});
+test('Horário • distingue falta de permissão de pesquisa sem resultados', async () => {
+  await setupBusiness();
+  const profile = one('profiles').id;
+  for (const [tools, reason] of [
+    [[], 'permission'],
+    [['search_knowledge'], 'search_empty'],
+  ] as const) {
+    await change('profile', { id: profile, name: 'Eva', active: true, bases: ['Prime'], tools });
+    expect(await change('preview', { profile, input: hoursInput })).toMatchObject({
+      tool: 'handoff_to_human',
+      reason,
+    });
+  }
+});
+
+test('Horário • pergunta informativa não deixa um sim confirmar uma compra anterior', async () => {
+  await setupBusiness();
+  await say('Comprar Limpeza');
+  await say(hoursInput);
+  await say('Sim');
+  expect(one('orders')).toBeUndefined();
+  expect(one('offers').status).toBe('expired');
+});
+test('Horário • tabelas equivalentes e horários de entrega não geram conflito', async () => {
+  await setupBusiness();
+  for (const content of [
+    timetable,
+    timetable.replaceAll('–', ' às '),
+    timetable.replace('de funcionamento', 'de entregas').replace('14h00', '16h00'),
+  ])
+    await saveDocument(e, 'demo0', { category: 'Prime', title: 'Clínica', content });
+  await drain();
+  expect(await say(hoursInput)).toBe(naturalHours);
 });

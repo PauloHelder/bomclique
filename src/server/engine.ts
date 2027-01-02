@@ -1,3 +1,4 @@
+import { openingHours, openingQuestion } from './hours';
 import { utterance, voice, transferNotice, wantsHuman } from './dialogue';
 import { intent, schedule, validAnswer, presentFact, sentence, describeSchedule } from './rag';
 import { batch, query, uuid, type Env } from './core';
@@ -208,6 +209,21 @@ export async function respond(
   };
   const hour = new Date(Date.now() + 3600000).getUTCHours();
   const [open, close] = a.hours.split('-').map(Number);
+  function offerAvailability() {
+    m.topic = 'hours';
+    if (
+      style.appointments &&
+      !dayFollowUp &&
+      !style.sales &&
+      a.tools.includes('check_availability') &&
+      !m.times &&
+      !m.prompt
+    ) {
+      m.next = 'appointment';
+      suffix = ' ' + style.availability;
+    }
+  }
+
   async function decide(): Promise<string | null> {
     if (!turn && m.transferred) {
       reason = 'requested';
@@ -260,6 +276,7 @@ export async function respond(
       !m.service
     )
       return clarify('Sobre que serviço ou assunto gostaria de saber mais?');
+    const directHours = !follow && openingQuestion(question);
     if (confirm && m.prompt && turn) {
       const prior = await q(
         `SELECT r.acknowledged FROM runs r JOIN pending_jobs j ON j.organization_id=r.organization_id AND j.id=r.id
@@ -295,6 +312,7 @@ export async function respond(
     const explicitChoice = m.times && /^(?:opcao )?[1-5]$/.test(msg);
     if (
       e.MODE !== 'local' &&
+      !directHours &&
       !confirm &&
       !follow &&
       !explicitChoice &&
@@ -345,6 +363,21 @@ export async function respond(
       delete m.chosen;
       delete m.operation;
       delete m.times;
+    }
+    if (directHours) {
+      authorize('search_knowledge');
+      if (!a.bases.length) throw new Fault('permission');
+      if (turn) await phase(e, o, turn, 'retrieving');
+      const result = await openingHours(e, o, a.bases, question);
+      if (typeof result === 'string') {
+        reason = result;
+        return null;
+      }
+      sources = [result.source];
+      offerAvailability();
+      const answer = suffix ? sentence(result.answer) : result.answer;
+      if (result.source.doc === 'FAQ' && answer !== result.source.text) formatted = answer;
+      return answer;
     }
     if (matches.length > 1) return 'Pode indicar um único serviço?';
     if (named && !confirm) {
@@ -665,6 +698,7 @@ export async function respond(
         .join(' ');
     }
     authorize('search_knowledge');
+    if (!a.bases.length) throw new Fault('permission');
     if (turn) await phase(e, o, turn, 'retrieving');
     sources = await search(e, o, a.bases, question);
     if (
@@ -686,21 +720,11 @@ export async function respond(
       sources = sources.filter((source) => normalize(source.text).includes(day));
     }
     const first = sources[0];
-    if (!first) return null;
-    if (intent(question).includes('horario')) {
-      m.topic = 'hours';
-      if (
-        style.appointments &&
-        !dayFollowUp &&
-        !style.sales &&
-        a.tools.includes('check_availability') &&
-        !m.times &&
-        !m.prompt
-      ) {
-        m.next = 'appointment';
-        suffix = ' ' + style.availability;
-      }
+    if (!first) {
+      reason = 'search_empty';
+      return null;
     }
+    if (intent(question).includes('horario')) offerAvailability();
     if (first.doc === 'FAQ' || e.MODE === 'local') {
       sources = [first];
       if (intent(question).includes('horario') && !normalize(question).includes('fora')) {
@@ -717,7 +741,11 @@ export async function respond(
       }
       return first.text;
     }
-    const { answer, citations } = await new Chat(e, o).ground(question, sources, a);
+    const { answer, citations } = await new Chat(e, o).ground(question, sources, a).catch((err) => {
+      if (err instanceof Fault && err.code === 'invalid') reason = 'model_rejected';
+      throw err;
+    });
+    reason = 'model_rejected';
     const selected = [...new Set(citations)].map((i) => sources[i]);
     if (selected.some((s) => !s || s.doc === 'FAQ')) return null;
     if (intent(question).includes('horario') && schedule(first.text).length && !selected.includes(first))
@@ -730,6 +758,7 @@ export async function respond(
       )
     )
       return null;
+    reason = '';
     sources = selected;
     if (
       intent(question).includes('horario') &&
@@ -746,7 +775,7 @@ export async function respond(
     const fact = await decide();
     reply = fact ? presentFact(fact, prefix, suffix) : null;
   } catch (err) {
-    reason = err instanceof Fault ? err.code : 'provider';
+    reason ||= err instanceof Fault ? err.code : 'provider';
   }
   if (!reply) {
     tool = 'handoff_to_human';
