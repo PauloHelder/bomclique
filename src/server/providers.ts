@@ -234,7 +234,7 @@ export class EvolutionWhatsAppProvider implements WhatsAppProvider {
       headers: { apikey: key, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     });
-    return { status: r.status, ok: r.ok, data: await r.json().catch(() => null) };
+    return { status: r.status, ok: r.ok, data: await r.json().catch(() => undefined) };
   }
   private async checked(path: string, body?: object, key?: string) {
     const r = await this.request(path, body, key);
@@ -267,18 +267,43 @@ export class EvolutionWhatsAppProvider implements WhatsAppProvider {
       })
       .parse(data).base64;
   }
+  private destination(channel: string) {
+    return this.e.BASE_URL + '/api/evolution/' + channel;
+  }
+  async webhookState(channel: string): Promise<'free' | 'bomclique' | 'occupied' | 'unknown'> {
+    if (!this.e.BASE_URL.startsWith('https://')) return 'unknown';
+    try {
+      let result = await this.request('/webhook/find/' + this.instance);
+      if (result.status !== 200) return 'unknown';
+      // Evolution 2.3.7 also returns JSON null for an instance missing from its monitor.
+      if (result.data === null) {
+        await this.connection();
+        // Recheck after the round trip so a newly configured target wins.
+        result = await this.request('/webhook/find/' + this.instance);
+        if (result.status !== 200) return 'unknown';
+        if (result.data === null) return 'free';
+      }
+      const record = z.object({ url: z.string().min(1), enabled: z.boolean() }).safeParse(result.data);
+      if (!record.success) return 'unknown';
+      return record.data.url === this.destination(channel) ? 'bomclique' : 'occupied';
+    } catch {
+      return 'unknown';
+    }
+  }
   async subscribe(channel: string, secret: string) {
-    if (!this.e.BASE_URL.startsWith('https://')) throw new Fault('config');
+    const status = await this.webhookState(channel);
+    if (status !== 'free' && status !== 'bomclique') return status;
     await this.checked('/webhook/set/' + this.instance, {
       webhook: {
         enabled: true,
-        url: this.e.BASE_URL + '/api/evolution/' + channel,
+        url: this.destination(channel),
         headers: { 'x-bomclique-secret': secret },
         byEvents: false,
         base64: false,
         events: ['MESSAGES_UPSERT', 'MESSAGES_UPDATE', 'CONNECTION_UPDATE'],
       },
     });
+    return 'bomclique' as const;
   }
   async connection(): Promise<State> {
     const data = await this.checked('/instance/connectionState/' + this.instance);

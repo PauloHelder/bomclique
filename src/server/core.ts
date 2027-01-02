@@ -58,7 +58,7 @@ export async function publish(e: Env, org: string, id: string) {
 }
 export type Channel = {
   organization_id:string; id:string; phone:string; provider:'meta'|'evolution'|'fake';
-  enabled:number; version:number; credential:string|null; hook:string|null; origin:string|null; state:string;
+  enabled:number; send_blocked:number; version:number; credential:string|null; hook:string|null; origin:string|null; state:string;
 };
 export function authorized(e:Env,c:Pick<Channel,'organization_id'|'id'|'phone'|'provider'|'origin'>) {
   if(c.id==='main') return e.MODE==='local' || (c.organization_id===e.TEST_ORG && c.phone===e.TEST_PHONE_ID);
@@ -93,7 +93,8 @@ export async function receive(e: Env, phone: string, external: string, from: str
  handoff=CASE WHEN excluded.mode='human' AND mode!='human' THEN 'media' ELSE handoff END,
  preference=CASE WHEN mode='closed' THEN 'ai' ELSE preference END,
  mode=CASE WHEN excluded.mode='human' THEN 'human' WHEN mode='closed' THEN 'ai' ELSE mode END,
- version=version+CASE WHEN excluded.mode='human' OR mode='closed' THEN 1 ELSE 0 END`, uuid(), c, time, body ? 'ai' : 'human', body?null:'media',o, from), q(`INSERT INTO messages(organization_id,id,conversation,external,body,author,status) VALUES(?,?,(${conv}),?,?,'contact','received')`, id, o, c, from, external, body || 'Conteúdo não suportado • Atendimento humano necessário'), q(`INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'ai' FROM conversations WHERE organization_id=? AND id=(${conv}) AND mode='ai' AND transport IS NULL`, id, o, o, c, from), q("UPDATE channels SET received=unixepoch(),last_event=unixepoch() WHERE organization_id=? AND id=? AND enabled=1",c), q("INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)",uuid())]).then(async r => {
+ version=version+CASE WHEN excluded.mode='human' OR mode='closed' THEN 1 ELSE 0 END`, uuid(), c, time, body ? 'ai' : 'human', body?null:'media',o, from), q(`INSERT INTO messages(organization_id,id,conversation,external,body,author,status) VALUES(?,?,(${conv}),?,?,'contact','received')`, id, o, c, from, external, body || 'Conteúdo não suportado • Atendimento humano necessário'), q(`INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'ai' FROM conversations WHERE organization_id=? AND id=(${conv}) AND mode='ai' AND transport IS NULL
+ AND EXISTS(SELECT 1 FROM channels ch WHERE ch.organization_id=conversations.organization_id AND ch.id=conversations.channel AND ch.enabled=1 AND ch.send_blocked=0)`, id, o, o, c, from), q("UPDATE channels SET received=unixepoch(),last_event=unixepoch() WHERE organization_id=? AND id=? AND enabled=1",c), q("INSERT INTO booking_checks(organization_id,id,valid) VALUES(?,?,changes()=1)",uuid())]).then(async r => {
       await notifyInbox(e,o,undefined,id);
       if (r[5].meta.changes) await publish(e, o, id);
     });
@@ -117,7 +118,7 @@ export async function delivery(e: Env, phone: string, id: string, status: string
     q(`INSERT INTO receipts(organization_id,channel,external,status,code) VALUES(?,?,?,?,?)
       ON CONFLICT DO UPDATE SET status=excluded.status,code=excluded.code
       WHERE (status='sent' AND excluded.status!='sent') OR (status='delivered' AND excluded.status='read')`,c.id,external,status,code),
-    q("UPDATE channels SET last_event=unixepoch(),last_delivery=?2,error=CASE WHEN ?4=131030 AND enabled=1 THEN '131030' ELSE error END WHERE organization_id=?1 AND id=?3 AND changes()=1",status,c.id,code),
+    q("UPDATE channels SET last_event=unixepoch(),last_delivery=?2,error=CASE WHEN ?4=131030 AND enabled=1 AND send_blocked=0 THEN '131030' ELSE error END WHERE organization_id=?1 AND id=?3 AND changes()=1",status,c.id,code),
     applyReceipt(e,o,c.id,external)
   ]);
   if(results[2].meta.changes){

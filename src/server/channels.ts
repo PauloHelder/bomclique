@@ -7,7 +7,7 @@ import { AccessDenied, EvolutionWhatsAppProvider, evolutionOrigin, providerFor }
 export async function channels(e: Env, o: string) {
   const q = query(e, o);
   const rows =
-    await q(`SELECT c.id,c.name,c.provider,c.phone,c.number,c.enabled,c.state,c.checked,c.connected,
+    await q(`SELECT c.id,c.name,c.provider,c.phone,c.number,c.enabled,c.send_blocked,c.state,c.checked,c.connected,
     c.last_event,c.last_delivery,c.received,c.error,c.version,coalesce(a.profile,'main') profile,
     coalesce(json_extract(p.config,'$.name'),g.name) agent
     FROM channels c LEFT JOIN assignments a ON a.organization_id=c.organization_id AND a.id=c.id
@@ -47,7 +47,9 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
         'disable',
         'enable',
         'check',
+        'inspect',
         'subscribe',
+        'unblock',
         'connect',
         'create',
         'simulate',
@@ -143,6 +145,25 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
     return { id: channel };
   }
   if (!old) throw new Fault('conflict');
+  if (action === 'unblock') {
+    if (
+      !old.enabled ||
+      !old.send_blocked ||
+      !authorized(e, old) ||
+      !z.object({ confirm: z.literal(true) }).safeParse(input).success
+    )
+      throw new Fault('permission');
+    const result = await batch(e, [
+      q(
+        "UPDATE channels SET send_blocked=0,error=NULL,state='unchecked',version=version+1 WHERE organization_id=? AND id=? AND version=? AND enabled=1 AND send_blocked=1",
+        id,
+        version,
+      ),
+      audit,
+    ]);
+    if (!result[0].meta.changes) throw new Fault('conflict');
+    return {};
+  }
   if (action === 'disable' || action === 'enable') {
     if (
       action === 'enable' &&
@@ -151,7 +172,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       throw new Fault('permission');
     const res = await batch(e, [
       q(
-        "UPDATE channels SET enabled=?2,state='unchecked',error=NULL,version=version+1 WHERE organization_id=?1 AND id=?3 AND version=?4",
+        "UPDATE channels SET enabled=?2,state='unchecked',error=CASE WHEN send_blocked=1 THEN error ELSE NULL END,version=version+1 WHERE organization_id=?1 AND id=?3 AND version=?4",
         Number(action === 'enable'),
         id,
         version,
@@ -184,7 +205,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
     if (action === 'check') {
       const state = await api.connection();
       await q(
-        "UPDATE channels SET checked=unixepoch(),state=?2,connected=CASE WHEN ?2='open' THEN unixepoch() ELSE connected END,error=CASE WHEN enabled=1 THEN NULL ELSE error END WHERE organization_id=?1 AND id=?3 AND version=?4",
+        "UPDATE channels SET checked=unixepoch(),state=?2,connected=CASE WHEN ?2='open' THEN unixepoch() ELSE connected END,error=CASE WHEN enabled=1 AND send_blocked=0 THEN NULL ELSE error END WHERE organization_id=?1 AND id=?3 AND version=?4",
         state,
         id,
         version,
@@ -192,8 +213,9 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
       return { state };
     }
     if (!(api instanceof EvolutionWhatsAppProvider) || !old.enabled) throw new Fault('permission');
+    if (action === 'inspect') return { webhook: await api.webhookState(old.id) };
     if (action === 'subscribe' && old.hook)
-      await api.subscribe(old.id, await vault(e, o, 'hook:' + old.id, old.hook, true));
+      return { webhook: await api.subscribe(old.id, await vault(e, o, 'hook:' + old.id, old.hook, true)) };
     else if (action === 'create') await api.create();
     else if (action === 'connect') {
       if ((await api.connection()) === 'open') throw new Fault('conflict');
@@ -206,7 +228,7 @@ export async function configure(e: Env, o: string, actor: string, input: unknown
     if (err instanceof Fault && err.code === 'conflict') throw err;
     const auth = err instanceof Fault && err.code === 'permission';
     await q(
-      "UPDATE channels SET checked=unixepoch(),state='error',error=?2,enabled=CASE WHEN ?3 THEN 0 ELSE enabled END WHERE organization_id=?1 AND id=?4 AND version=?5 AND enabled=1",
+      "UPDATE channels SET checked=unixepoch(),state='error',error=CASE WHEN send_blocked=1 THEN error ELSE ?2 END,send_blocked=CASE WHEN ?3 THEN 1 ELSE send_blocked END WHERE organization_id=?1 AND id=?4 AND version=?5 AND enabled=1",
       err instanceof AccessDenied ? err.diagnostic : auth ? 'auth' : 'provider',
       Number(auth),
       id,

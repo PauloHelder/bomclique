@@ -149,11 +149,11 @@ app.get('/api/o/:org/:op', async c => {
         channel: await q("SELECT phone FROM channels WHERE organization_id=? AND id='main' AND enabled=1").first()
       });
     case 'chat':
-      return c.json(await q("SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,t.name FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND v.id=?",name.parse(p.id)).first())
+      return c.json(await q("SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,t.name FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND v.id=?",name.parse(p.id)).first())
     case 'chats':
       {
         const filter = z.enum(['ai', 'human', 'closed', '']).parse(p.mode || '');
-        return c.json((await q(`SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,t.name,v.updated*1000000+v.rowid AS cursor,
+        return c.json((await q(`SELECT v.*,(SELECT name FROM channels WHERE organization_id=v.organization_id AND id=v.channel) channelName,(SELECT send_blocked FROM channels WHERE organization_id=v.organization_id AND id=v.channel) sendBlocked,t.name,v.updated*1000000+v.rowid AS cursor,
  (SELECT body FROM messages WHERE organization_id=v.organization_id AND conversation=v.id ORDER BY created DESC,rowid DESC LIMIT 1) snippet
  FROM conversations v JOIN contacts t ON t.organization_id=v.organization_id AND t.id=v.contact WHERE v.organization_id=? AND t.name LIKE ? AND (?='' OR v.mode=?) AND (?='' OR v.channel=?) AND v.updated*1000000+v.rowid<? ORDER BY v.updated DESC,v.rowid DESC LIMIT 30`, '%' + (p.search || '').slice(0, 100) + '%', filter, filter,p.channel||'',p.channel||'', cursor).all()).results);
       }
@@ -257,7 +257,7 @@ app.post('/api/o/:org/:op', async c => {
     }
     case 'resume':{
       const id=name.parse(p.id)
-      const result=await batch(e,[q("UPDATE conversations SET transport=NULL,diagnostic=NULL,version=version+1,updated=unixepoch() WHERE organization_id=? AND id=? AND version=? AND transport IS NOT NULL",id,z.number().int().min(0).parse(p.version)),q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? WHERE changes()=1",uuid(),'resume:'+id,actor)])
+      const result=await batch(e,[q("UPDATE conversations SET transport=NULL,diagnostic=NULL,version=version+1,updated=unixepoch() WHERE organization_id=? AND id=? AND version=? AND transport IS NOT NULL AND EXISTS(SELECT 1 FROM channels c WHERE c.organization_id=conversations.organization_id AND c.id=conversations.channel AND c.enabled=1 AND c.send_blocked=0)",id,z.number().int().min(0).parse(p.version)),q("INSERT INTO audit_logs(organization_id,id,action,actor) SELECT ?,?,?,? WHERE changes()=1",uuid(),'resume:'+id,actor)])
       if(!result[0].meta.changes)throw new Fault('conflict')
       await notifyInbox(e,o,id)
       break
@@ -271,7 +271,7 @@ app.post('/api/o/:org/:op', async c => {
       {
         const id = uuid(),
           v = name.parse(p.id);
-        const result = await batch(e, [q("INSERT INTO messages(organization_id,id,conversation,body,author,status) SELECT ?,?,id,?,'human','pending' FROM conversations WHERE organization_id=? AND id=? AND mode='human' AND transport IS NULL AND owner=? AND EXISTS(SELECT 1 FROM channels c WHERE c.organization_id=conversations.organization_id AND c.id=conversations.channel AND c.enabled=1 AND (c.provider!='evolution' OR c.state='open')) AND last_in>unixepoch()-86400", id, body.parse(p.body), o, v, actor), q("INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'human' FROM conversations WHERE organization_id=? AND id=? AND changes()=1", id, o, v), audit]);
+        const result = await batch(e, [q("INSERT INTO messages(organization_id,id,conversation,body,author,status) SELECT ?,?,id,?,'human','pending' FROM conversations WHERE organization_id=? AND id=? AND mode='human' AND transport IS NULL AND owner=? AND EXISTS(SELECT 1 FROM channels c WHERE c.organization_id=conversations.organization_id AND c.id=conversations.channel AND c.enabled=1 AND c.send_blocked=0 AND (c.provider!='evolution' OR c.state='open')) AND last_in>unixepoch()-86400", id, body.parse(p.body), o, v, actor), q("INSERT INTO pending_jobs(organization_id,id,conversation,version,kind) SELECT ?,?,id,version,'human' FROM conversations WHERE organization_id=? AND id=? AND changes()=1", id, o, v), audit]);
         if (!result[0].meta.changes) return c.json({
           error: 'Assuma a conversa dentro da janela de 24 horas.'
         }, 409);

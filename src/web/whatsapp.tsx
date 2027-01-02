@@ -115,6 +115,7 @@ type Row = {
   profile: string;
   version: number;
   enabled: number;
+  send_blocked: number;
   checked: number;
   connected: number;
   received: number;
@@ -133,6 +134,10 @@ const labels: Record<string, string> = {
   evolution: 'Evolution API',
   fake: 'Simulador local',
   open: 'Ligada',
+  free: 'Livre',
+  bomclique: 'BomClique',
+  occupied: 'Ocupado',
+  unknownHook: 'Desconhecido',
   unchecked: 'Por verificar',
   connecting: 'A conectar',
   close: 'Desligada',
@@ -156,6 +161,7 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
   const [list, set] = useState<List>(),
     [selected, choose] = useState(''),
     [provider, pick] = useState('meta');
+  const [hook, setHook] = useState('unknown');
   const editVersion = useRef<number | undefined>(undefined);
   const [busy, lock] = useState(false),
     [error, fail] = useState(''),
@@ -181,6 +187,7 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
     }
   }, [qr]);
   function open(r?: Row) {
+    setHook('unknown');
     editVersion.current = r?.version;
     choose(r?.id ?? 'new');
     pick(r?.provider ?? (local ? 'fake' : 'meta'));
@@ -200,14 +207,20 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
     tell('');
     show('');
     try {
-      const res = await api<{ qr?: string; state?: string }>(base + 'channels', {
+      if (action === 'inspect' || action === 'subscribe') setHook('unknown');
+      const res = await api<{ qr?: string; state?: string; webhook?: string }>(base + 'channels', {
         action,
         id: row?.id,
         version: editVersion.current,
         ...data,
       });
+      if (res.webhook) {
+        setHook(res.webhook);
+        if (action === 'subscribe' && res.webhook === 'bomclique') tell('Webhook configurado.');
+        return;
+      }
       if (res.qr) show(res.qr);
-      if (['add', 'edit', 'disable', 'enable'].includes(action)) close();
+      if (['add', 'edit', 'disable', 'enable', 'unblock'].includes(action)) close();
       tell(res.state ? 'Acesso verificado · ' + labels[res.state] : 'Operação concluída.');
     } catch (e) {
       fail((e as Error).message);
@@ -246,12 +259,14 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
                 <MessageCircle />
               </span>
               <h3 className="truncate">{r.name}</h3>
-              <Badge active={!!r.enabled && r.state === 'open'}>
+              <Badge active={!!r.enabled && !r.send_blocked && r.state === 'open'}>
                 {!r.enabled
                   ? 'Desactivado'
-                  : r.provider === 'meta' && r.state === 'open'
-                    ? 'API acessível'
-                    : labels[r.state]}
+                  : r.send_blocked
+                    ? 'Só recepção'
+                    : r.provider === 'meta' && r.state === 'open'
+                      ? 'API acessível'
+                      : labels[r.state]}
               </Badge>
             </div>
             <p className="break-all">
@@ -356,6 +371,26 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
               {row && (
                 <>
                   <h3>Diagnóstico</h3>
+                  {!!row.send_blocked && (
+                    <>
+                      <p role="alert">
+                        {labels[row.error] || 'Envios bloqueados.'}{' '}
+                        {row.enabled ? 'A recepção continua activa.' : ''}
+                      </p>
+                      {!!row.enabled && (
+                        <Button
+                          type="button"
+                          onClick={() =>
+                            confirm(
+                              'Confirmou a resolução do problema? As mensagens antigas não serão reenviadas.',
+                            ) && send('unblock', { confirm: true })
+                          }
+                        >
+                          Reactivar envios
+                        </Button>
+                      )}
+                    </>
+                  )}
                   <p>
                     O teste de acesso não envia mensagens. Peça uma mensagem ao contacto e consulte o estado
                     da resposta.
@@ -382,10 +417,16 @@ export function Channel({ local, base }: { local: boolean; base: string }) {
                           Criar instância
                         </Button>
                       )}
+                      <p role="status">Webhook · {hook === 'unknown' ? labels.unknownHook : labels[hook]}</p>
+                      <Button type="button" onClick={() => send('inspect')}>
+                        Verificar webhook
+                      </Button>
                       <Button
                         type="button"
+                        disabled={hook !== 'free' && hook !== 'bomclique'}
                         onClick={() =>
-                          confirm('Substituir o webhook actual desta instância?') && send('subscribe')
+                          confirm('Configurar o webhook deste canal após nova verificação?') &&
+                          send('subscribe')
                         }
                       >
                         Configurar webhook

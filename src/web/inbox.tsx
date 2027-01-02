@@ -7,6 +7,7 @@ import { Info, CheckCheck, Check, ArrowLeft, X, Search, MessagesSquare } from 'l
 import { Button, Avatar, api, modes, type Context, type Mode } from './ui';
 type Chat = {
   channelName: string;
+  sendBlocked: number;
   name: string;
   id: string;
   snippet: string;
@@ -430,7 +431,7 @@ export function Inbox({
             <span className="min-w-0 flex-1">
               <b className="block truncate">{c.name}</b>
               <small className="block truncate">
-                {c.transport ? 'Envio bloqueado · ' : c.handoff ? 'Transferida · ' : ''}
+                {c.sendBlocked || c.transport ? 'Envio bloqueado · ' : c.handoff ? 'Transferida · ' : ''}
                 {c.channelName} · {c.snippet}
               </small>
             </span>
@@ -527,6 +528,7 @@ export function Inbox({
                 Preferência · {modes[chat.preference]} · As mensagens anteriores não serão reenviadas.
               </small>
               <Button
+                disabled={!!chat.sendBlocked}
                 className="outlineBtn"
                 onClick={() => {
                   if (
@@ -613,7 +615,9 @@ export function Inbox({
               Ver novas mensagens ↓
             </Button>
           )}
-          {chat.transport ? (
+          {chat.sendBlocked ? (
+            <div className="composeBar">Só recepção · Envios bloqueados no canal {chat.channelName}</div>
+          ) : chat.transport ? (
             <div className="composeBar">Envios suspensos</div>
           ) : chat.mode === 'human' ? (
             <MessageBar

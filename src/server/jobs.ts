@@ -68,7 +68,12 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
         id,
         lease,
       );
-    if (!data?.enabled || !authorized(e, data) || (data.provider === 'evolution' && data.state !== 'open')) {
+    if (
+      !data?.enabled ||
+      data.send_blocked ||
+      !authorized(e, data) ||
+      (data.provider === 'evolution' && data.state !== 'open')
+    ) {
       await finish('cancelled', 'version/window/channel').run();
       return;
     }
@@ -122,7 +127,7 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
       q(
         `UPDATE pending_jobs SET state='sending',due=unixepoch()+90 WHERE organization_id=? AND id=? AND lease=? AND state='working'
  AND EXISTS(SELECT 1 FROM conversations WHERE organization_id=? AND id=? AND version=? AND mode=? AND transport IS NULL AND last_in>unixepoch()-86400)
- AND EXISTS(SELECT 1 FROM channels WHERE organization_id=? AND id=? AND version=? AND enabled=1 AND (provider!='evolution' OR state='open'))
+ AND EXISTS(SELECT 1 FROM channels WHERE organization_id=? AND id=? AND version=? AND enabled=1 AND send_blocked=0 AND (provider!='evolution' OR state='open'))
  AND (kind='human' OR EXISTS(SELECT 1 FROM runs r WHERE r.organization_id=? AND r.id=? AND r.reply IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM json_each(r.sources) src WHERE
  CASE WHEN json_extract(src.value,'$.doc')='FAQ' THEN NOT EXISTS(
@@ -219,7 +224,7 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
     result.push(
       q(
         `UPDATE channels SET last_delivery=coalesce((SELECT status FROM receipts WHERE organization_id=?1 AND channel=?4 AND external=?6),?2),
-      error=CASE WHEN ?3=131030 AND enabled=1 THEN '131030' ELSE error END
+      error=CASE WHEN ?3=131030 AND enabled=1 AND send_blocked=0 THEN '131030' ELSE error END
       WHERE organization_id=?1 AND id=?4 AND version=?5`,
         state,
         failure?.metaCode ?? null,
@@ -236,7 +241,7 @@ export async function consume(e: Env, id: string, provider?: Pick<WhatsAppProvid
     )
       result.push(
         q(
-          "UPDATE channels SET enabled=0,state='error',error=?2 WHERE organization_id=?1 AND id=?3 AND version=?4",
+          "UPDATE channels SET send_blocked=1,state='error',error=?2 WHERE organization_id=?1 AND id=?3 AND version=?4",
           String([190, 131031].includes(failure.metaCode ?? 0) ? failure.metaCode : 'auth'),
           data.id,
           data.version,
